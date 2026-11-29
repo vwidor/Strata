@@ -143,6 +143,17 @@ void copy_rows_strided(float* dst, const float* src, int64_t rows, int64_t w, in
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err = nullptr);
+/// Partial-VRAM on-device hit plan (`STRATA_VERIFY_DEVICE_HITS=1`, `--pcie-frac 0`, CUDA / HIP): groups only the
+/// resident routed experts (`res_layer[e] >= 0`) in first-occurrence routing order into `plan` (`counts = {hit_groups,
+/// hit_entries, 0}`), matching `expert_pool_dispatch_multi` when `fetches == 0` without waiting on `m_flagA_`/`m_flagB_`.
+void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
+                        const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
+                        long long capx, void* stream);
+/// Opt-in `STRATA_ROUTE_TAIL_RENORM=1` (CUDA / HIP): zeroes routing weights of missed experts (`res_layer[e] < 0`)
+/// routed exclusively at rank >= `tail_rank` across the `n_tok` rows of the window, and rescales each row's remaining
+/// weights so their sum equals the row's original router weight sum.
+void route_tail_renorm(const int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, int k, int n_expert,
+                       int tail_rank, void* stream);
 /// wait_flag_ge that also returns when *skip == value (device memory).
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream);
 /// copy_i32_from_mapped unless *skip == value.
@@ -217,6 +228,14 @@ void argmax_rows(const float* logits, int n_rows, int n, void* scratch, int32_t*
 /// null skips the guard). Avoids a second full-vocab pass over head logits.
 void argmax_rows_nf(const float* logits, int n_rows, int n, void* scratch, int32_t* out, uint32_t* nf_flags,
                     void* stream);
+/// Same reduction as argmax_rows, adding `idx_offset` to each winning index and optionally writing each row's winning logit to `out_val`.
+void argmax_rows_val_idx(const float* logits, int n_rows, int n, int idx_offset, void* scratch, float* out_val,
+                         int32_t* out_idx, void* stream);
+/// Merge two half-vocabulary argmax results while preserving lower-index tie breaking (`b > a`).
+void argmax_merge_halves(const float* v0, const int32_t* i0, const float* v1, const int32_t* i1, int n_rows,
+                         int32_t* out, void* stream);
+/// Bitwise OR `src[0..n)` into `dst[0..n)`.
+void or_u32_rows(uint32_t* dst, const uint32_t* src, int n, void* stream);
 /// On-GPU single-row logprobs summary (STRATA_GPU_LOGPROBS=1): computes FP64 logsumexp, token logit, and either
 /// top-K (id, logit) pairs (k <= 24) or gathered allowed-id logits, downloading <512 B instead of ~1 MB logits.
 struct RowLogprobOut {

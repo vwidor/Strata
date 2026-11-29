@@ -2,7 +2,7 @@
 
 A switch has a default (``on`` or ``off``).  In its other state it writes exactly the engine environment below into the model's run config ("env"); back in
 its default it removes those entries, so a default launch carries none of them and is byte for byte what 0.2.6 started.  The names are the engine switch
-contract (phaseA-tests/notes-027-plan.md).  The app does the same in apps/host/server/native-settings.mjs (SPEED_SWITCHES); tests/terminal/test_speed_switches.py
+contract (phaseA-tests/notes-027-plan.md).  The app does the same in app/host/server/native-settings.mjs (SPEED_SWITCHES); tests/terminal/test_speed_switches.py
 reads that file and fails when the two disagree, so the Terminal and the app cannot drift apart.
 
 - "Faster long prompts" (Qwen KVA) is OFF by default (owner decision, 26 October): ``STRATA_KVA=1`` turns it on.  A file that holds ``STRATA_KVA=0`` (the
@@ -66,6 +66,16 @@ SWITCHES: tuple[Switch, ...] = (
            choices=(("7", "On"),) + tuple((str(r), str(r)) for r in (1, 2, 3, 4, 5, 6, 8, 9)),
            choice_note="Lower numbers skip more parts and are faster; answers can change more. Only 7 has been measured.",
            choice_sets="set 7 to turn it on, or 1 to 9 to choose how much is skipped"),
+    # Inkling-2-Mini opt-in router tail skip (lane TAILSKIP, owner 2026-11-26): two presets, both OFF by default and never the default.  `strata launch --turbo` and
+    # `--turbo-max` write STRATA_INK_TAIL_SKIP=turbo / turbo-max, the engine expands the names (engine/src/inkling2/cuda/ink_tail_skip.cuh).  Terminal only.
+    # turbo: Pass 2 only, about 3 % of the expert reads skipped, KL about 1e-3.  turbo-max: about 16 % skipped, KL about 1.3e-2.  docs/INKLING_TURBO.md.
+    Switch("inkling_turbo", "Inkling: skip rarely used experts (turbo)",
+           "Faster answers on Inkling-2-Mini: experts that matter least for a word are not read. Answers differ slightly from exact. Off by default.",
+           (("STRATA_INK_TAIL_SKIP", "turbo"),), "inkling-tail", default="off", terminal_only=True,
+           words=(("on", "On"), ("off", "Off (default)")),
+           choices=(("turbo", "Turbo"), ("turbo-max", "Turbo max")),
+           choice_note="Turbo skips about 3 percent of the expert reads; turbo-max about 16 percent, which is faster and changes answers more.",
+           choice_sets="set turbo (about 3 percent of the reads skipped) or turbo-max (about 16 percent, faster, answers differ more)"),
     # (0.2.16: the "Picture reader" row, STRATA_VISION_TOWER=mtmd for llama.cpp's reader, is gone with llama.cpp's reader itself: Strata's own reader is the
     # only one.  A run config that still carries the entry starts as before; strata-vision no longer reads the name.)
     # Troubleshooting only, in the Terminal's Advanced table and nowhere else: every Qwen 0.2.7 default back to its 0.2.6 behaviour.
@@ -123,6 +133,9 @@ def applies(switch: Switch | str, cfg: Mapping[str, Any] | None, gpus: Iterable[
         return not (cfg or {}).get("arch") and backend == "cuda" and _small_nvidia(gpus)
     if sw.only == "qwen-radeon-9000":
         return backend == "hip" and _radeon_9000(gpus)
+    if sw.only == "inkling-tail":
+        # the Inkling engine has the skip on CUDA and HIP (its direct MoE path)
+        return str((cfg or {}).get("arch") or "").lower() == "inkling2_loop" and backend in ("cuda", "hip")
     if sw.only == "tail-skip":
         # the engine reads STRATA_ROUTE_TAIL_SKIP on CUDA builds and on HIP gfx1200/gfx1201 only
         return backend == "cuda" or (backend == "hip" and _radeon_9000(gpus))
@@ -135,7 +148,7 @@ def applicable(cfg: Mapping[str, Any] | None, gpus: Iterable[Mapping[str, Any]] 
 
 
 def app_switches() -> list[Switch]:
-    """The switches the app shows (apps/host/server/native-settings.mjs SPEED_SWITCHES): all but the Terminal-only ones."""
+    """The switches the app shows (app/host/server/native-settings.mjs SPEED_SWITCHES): all but the Terminal-only ones."""
     return [s for s in SWITCHES if not s.terminal_only]
 
 

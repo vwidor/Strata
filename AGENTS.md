@@ -12,7 +12,7 @@
 
 **Benchmarking rule:** **Always pause live traffic for clean measurements** — before running any benchmark, micro-benchmark, or latency/throughput check on a GPU host, pause live traffic (e.g. stop the live service and run the benchmark on an isolated `127.0.0.1` staging port matching production memory-lock limits, then restore production immediately afterward in a `finally` block) so concurrent client requests never skew timings or VRAM readings. Use **fast verification runs** (targeted kernel parity/micro-benchmarks or short single-pass checks of ~30–60 s). Do **not** run slow multi-round full-reload A/B sweeps across many arms. Speed checks never replace the mandatory quality & parity gate above.
 
-Version 0.2.17, engine 0.1.63. The public model families are
+Version 0.2.23, engine 0.1.70. The public model families are
 Qwen3.8-Flash-Next and Qwen3.6-35B-A3B. Read **[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs, hardware limits and
 source-backed claims. Articles and videos should use **[docs/MEDIA_KIT.md](docs/MEDIA_KIT.md)**.
 
@@ -25,7 +25,7 @@ Strata has three parts:
 
 - **The app** (`app/desktop`, the Tauri shell; `app/host`, the Node host and the web UI). It is for people who do
   not want a terminal. One installer per system ([latest release](https://github.com/Niko1221/Strata/releases/latest)):
-  `Strata-0.2.17-windows-x64-setup.exe`, `Strata-0.2.17-linux-x86_64.AppImage`, `Strata-0.2.17-macos-arm64.dmg`.
+  `Strata-0.2.23-windows-x64-setup.exe`, `Strata-0.2.23-linux-x86_64.AppImage`, `Strata-0.2.23-macos-arm64.dmg`.
   The Windows and Linux installers carry no engine: the app downloads the engine for the graphics card on first
   start, or installs a file the user already has. The Mac dmg keeps its small Metal engine inside.
 - **The Terminal** (`strata.py`, `strata_cli/`, `strata_control/`): the `strata` command. It sets up a model, serves
