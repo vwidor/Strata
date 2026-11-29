@@ -104,9 +104,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
+  if(STRATA_ENABLE_HIP OR NOT STRATA_NATIVE_EXPERTS)
+    target_sources(strata_kernels PRIVATE
+      src/kernels/cuda/nvfp4_decode_sm120_absent.cpp)
+  endif()
   if(STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE
-      src/kernels/cuda/nvfp4_decode_sm120_absent.cpp
       src/kernels/hip/hip_unsloth_wmma.cu
       src/kernels/hip/hip_unsloth_dp4a.cu)
   endif()
@@ -989,6 +992,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(gfx906_gdn_rec_head PRIVATE strata_prefill ${_strata_gpu_runtime_target})
     add_test(NAME gfx906_gdn_rec_head COMMAND gfx906_gdn_rec_head)
     set_tests_properties(gfx906_gdn_rec_head PROPERTIES TIMEOUT 120)
+    add_executable(gfx906_prefill_gr_write_norm_parity tests/hip/prefill_gr_write_norm_parity.cpp)
+    target_include_directories(gfx906_prefill_gr_write_norm_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(gfx906_prefill_gr_write_norm_parity PRIVATE strata_prefill ${_strata_gpu_runtime_target})
+    add_test(NAME gfx906_prefill_gr_write_norm_parity COMMAND gfx906_prefill_gr_write_norm_parity)
+    set_tests_properties(gfx906_prefill_gr_write_norm_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     if(STRATA_ROCBLAS_AVAILABLE)
       add_executable(gfx906_prefill_rocblas_gemm tests/hip/prefill_rocblas_gemm.cpp)
       target_include_directories(gfx906_prefill_rocblas_gemm PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill" ${_strata_gpu_include_directories})
@@ -1026,7 +1034,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(fused_gr_bench src/kernels/fused_gr_bench.cpp)
   target_include_directories(fused_gr_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(fused_gr_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
-  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
     # #6714 / #6713: the Q8_0 hyper-connection Tensor Core reads (sm_80+) on a real card; a trapping kernel or a wrong read fails the test
     # (it also runs clean under compute-sanitizer --tool memcheck). 1 iteration, T = 1..8.
     foreach(_mode "1;0" "2;0" "0;1" "0;2")

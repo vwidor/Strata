@@ -240,6 +240,7 @@ inline DispatchGuard compute_dispatch_guard(const char* gcn_arch, int cu_count, 
 }
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#include <hip/hip_runtime_api.h>
 // Unified GPU allocation handle that seamlessly supports both discrete VRAM (hipMalloc) and
 // UMA/iGPU zero-copy coherent GTT memory (hipHostMallocCoherent | hipHostMallocMapped).
 struct GpuBuffer {

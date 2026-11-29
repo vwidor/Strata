@@ -229,7 +229,6 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
             (((uintptr_t) (xn16 + xo)) & 7u) == 0 && (xn16_lo == nullptr || (((uintptr_t) (xn16_lo + xo)) & 7u) == 0)) {
             constexpr int N4 = N / 4;
             float4* r4 = reinterpret_cast<float4*>(r);
-            const float4* bo4 = reinterpret_cast<const float4*>(bo + t * N);
             const float4* w4 = reinterpret_cast<const float4*>(w + c * N);
             uint2* x4 = reinterpret_cast<uint2*>(xn16 + xo);
             uint2* xlo4 = xn16_lo ? reinterpret_cast<uint2*>(xn16_lo + xo) : nullptr;
@@ -242,7 +241,7 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
 #pragma unroll
             for (int d4 = threadIdx.x; d4 < N4; d4 += 256, ++k) {
                 const float4 rv = r4[d4];
-                const float4 bv = bo4[d4];
+                const float4 bv = ld_row_f4<BO_F16>(bo, t, N, 4 * d4);
                 const float4 xv = make_float4(fmaf(bv.x, sc, rv.x), fmaf(bv.y, sc, rv.y),
                                               fmaf(bv.z, sc, rv.z), fmaf(bv.w, sc, rv.w));
                 r4[d4] = xv;

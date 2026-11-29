@@ -805,8 +805,6 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     (void) ring_slots; (void) window; (void) part; (void) variant; (void) tag; (void) epoch_ptr;
 #endif
 }
-__device__ __forceinline__ void quant_block(float v, int blk, int col, int K, int8_t* __restrict__ xq, float* __restrict__ xd);
-
 __global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd,
                                   int16_t* __restrict__ xsum) {
     const int a = blockIdx.x;                      // kvh * 32 + qi
@@ -1898,7 +1896,8 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
                 sub[i] = mats[i];
                 sub[i].y = mats[i].y + (size_t) c0 * (size_t) mats[i].n_out;
             }
-            df2_gemm(sub, n, xqp + (size_t) c0 * (size_t) n_in, xd + (size_t) c0 * (size_t) nb, n_in, nc, stream);
+            df2_gemm(sub, n, xqp + (size_t) c0 * (size_t) n_in, xd + (size_t) c0 * (size_t) nb, n_in, nc, stream,
+                     xsum != nullptr ? xsum + (size_t) c0 * (size_t) (n_in / 16) : nullptr);
         }
         return;
     }

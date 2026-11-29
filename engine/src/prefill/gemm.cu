@@ -836,18 +836,28 @@ bool Gemm::set_dequant_side(uint16_t* scratch2, std::string& err) {
             side_scratch_ = nullptr;
             return false;
         }
+        cudaEvent_t r[2] = {nullptr, nullptr};
+        cudaEvent_t f[2] = {nullptr, nullptr};
+        bool made = true;
+        for (int i = 0; i < 2 && made; ++i) {
+            made = cudaEventCreateWithFlags(&r[i], cudaEventDisableTiming) == cudaSuccess &&
+                   cudaEventCreateWithFlags(&f[i], cudaEventDisableTiming) == cudaSuccess;
+        }
+        if (!made) {
+            for (int i = 0; i < 2; ++i) {
+                if (r[i]) (void) cudaEventDestroy(r[i]);
+                if (f[i]) (void) cudaEventDestroy(f[i]);
+            }
+            (void) cudaStreamDestroy(s);
+            (void) cudaGetLastError();
+            err = "prefill gemm: dequant side events";
+            side_scratch_ = nullptr;
+            return false;
+        }
         side_stream_ = s;
         for (int i = 0; i < 2; ++i) {
-            cudaEvent_t r = nullptr, f = nullptr;
-            const bool made = cudaEventCreateWithFlags(&r, cudaEventDisableTiming) == cudaSuccess &&
-                              cudaEventCreateWithFlags(&f, cudaEventDisableTiming) == cudaSuccess;
-            side_ready_[i] = r;   // kept even on a failure: the destructor frees what was made
-            side_free_[i] = f;
-            if (!made) {
-                err = "prefill gemm: dequant side events";
-                side_scratch_ = nullptr;
-                return false;
-            }
+            side_ready_[i] = r[i];
+            side_free_[i] = f[i];
         }
     }
     // both scratches are free once what the compute stream holds now is done (a rebind follows a stream sync, so

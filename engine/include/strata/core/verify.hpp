@@ -442,7 +442,7 @@ public:
     void set_pre_launch(std::function<bool(cudaStream_t cs, std::string& err)> f) { pre_launch_ = std::move(f); }
     /// the pool never plans a PCIe share (--pcie-frac 0): the window skips that path.  Before the first run.
     /// (STRATA_PCIE_NEVER: the caller also sets strata::core::set_pcie_never, so the pool cannot plan one.)
-    void set_no_pcie(bool on) { no_pcie_ = on; no_pcie_share_ = on; }
+    void set_no_pcie(bool on) { no_pcie_ = on; }
     void set_no_pcie_share(bool on) { no_pcie_share_ = on; }
     bool device_hits_active() const {
         return device_hits_ && no_pcie_share_ && !ar_on() && !always_publish_ && remote_opt_ == nullptr &&
@@ -484,8 +484,9 @@ private:
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
     int last_rows_[strata::kernels::kWindowMaxT] = {};                ///< the slots of the last batch window's rows
-    std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs
+    std::vector<int> bkey(const int* rows, int S, int hbase, bool deferred = false) const {   // #871: the doorbell variant has its own graphs
         std::vector<int> k = batch_key(rows, S, hbase);
+        k.push_back(deferred ? 1 : 0);
         k.push_back(ar_off_ ? 1 : 0);
         return k;
     }
@@ -617,8 +618,12 @@ private:
     bool no_pcie_ = false;                ///< set_no_pcie: no wait for the PCIe share and no PCIe launches
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
-    bool head_bitplane_used_ = false;     ///< captured graph ran vhead_bitplane_argmax directly into m_out_ (head_logits_ lazy)
-    void ensure_head_logits(int T);       ///< materialize full head_logits_ from head_mixed_ on demand when head_bitplane_used_
+    bool head_bitplane_used_ = false;     ///< set during record_window capture when vhead_bitplane_argmax ran directly into m_out_
+    mutable bool head_bitplane_pending_ = false; ///< active window used bit-plane argmax (head_logits_ lazy until materialized)
+    bool head_bitplane_exec_[2][strata::kernels::kVerifyLongT + 1] = {};
+    bool head_bitplane_exec_nr_[2][strata::kernels::kVerifyLongT + 1] = {};
+    std::map<std::vector<int>, bool> head_bitplane_bm_;
+    void ensure_head_logits(int T, bool sync = false) const; ///< materialize full head_logits_ from head_mixed_ on demand when head_bitplane_pending_
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
     unsigned* qcnt_ = nullptr;             ///< S26 STRATA_QFUSE: the HC read's q8_1 group counters (n_embd / 32)
     unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device

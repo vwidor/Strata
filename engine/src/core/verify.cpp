@@ -2071,10 +2071,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 float* hb = dc_dir ? (dc_h_ + (size_t) (gil * dc_rows_ + row_base_) * C) : (h_L_ + (size_t) gil * MT * C);
                 float* gate = dc_dir ? (dc_gate_ + (size_t) (gil * dc_rows_ + row_base_) * HV) : (gate_L_ + (size_t) gil * MT * HV);
                 float* beta = dc_dir ? (dc_beta_ + (size_t) (gil * dc_rows_ + row_base_) * HV) : (beta_L_ + (size_t) gil * MT * HV);
+                auto q8_is_inplace = [](const void* w) {
+                    const int8_t* qs = nullptr;
+                    return w != nullptr && strata::kernels::native_q8_0_packed_lookup(w, &qs, nullptr, nullptr, nullptr) &&
+                           static_cast<const void*>(qs) == w;
+                };
                 const bool use_mk = g_megakernel() && mk_counters_ != nullptr && lb_ == 0 && le_ == g.n_layers &&
                                     next_ == nullptr && !br && !sidem && !side_proj && !batch_rec_ && !self_commit &&
                                     tb == 0 && n >= 1 && n <= 8 && wqkv->native_type == 8 && wg->native_type == 8 &&
-                                    wout->native_type == 8;
+                                    wout->native_type == 8 &&
+                                    !q8_is_inplace(wqkv->native_data) && !q8_is_inplace(wg->native_data) &&
+                                    !q8_is_inplace(wout->native_data);
                 if (use_mk) {
                     mk_in_graph_ = true;
                     strata::kernels::MkGdnArgs mka;
@@ -3673,6 +3680,7 @@ bool Verifier::capture(int T, std::string& err) {
     const bool made = instantiate_evicting(exec_t, graph, {}, "verify: instantiate: ", err, T, iflags);
     cudaGraphDestroy(graph);
     if (!made) return false;
+    (ar_off_ ? head_bitplane_exec_nr_[sel_long_][T] : head_bitplane_exec_[sel_long_][T]) = head_bitplane_used_;
     const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
     const cudaError_t us = cudaStreamSynchronize(cs_);
     std::fprintf(stderr, "strata verify: captured the %d-token window (upload %s, sync %s) in %.1f ms\n", T,
@@ -3997,6 +4005,7 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+    head_bitplane_pending_ = ar_off_ ? head_bitplane_exec_nr_[sel_long_][T] : head_bitplane_exec_[sel_long_][T];
     (void) cudaStreamQuery(cs_);
     prelaunched_ = T;
     return true;
@@ -4207,6 +4216,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         graph_launched = true;
         if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+        head_bitplane_pending_ = ar_off_ ? head_bitplane_exec_nr_[sel_long_][T] : head_bitplane_exec_[sel_long_][T];
 #if defined(STRATA_VERIFY_HGL)
         (void) launch_o->query();
 #else
@@ -4685,9 +4695,14 @@ void Verifier::publish_plan(void* ctx) {
     *(volatile uint32_t*) v->h_flagA_ = v->cur_layer_ + 1;
 }
 
-void Verifier::ensure_head_logits(int T) {
-    if (!head_bitplane_used_ || head_ == nullptr || !head_->loaded() || head_mixed_ == nullptr || head_logits_ == nullptr)
+void Verifier::ensure_head_logits(int T, bool sync) const {
+#if defined(STRATA_GPU_METAL)
+    (void) T;
+    (void) sync;
+#else
+    if (!head_bitplane_pending_ || head_ == nullptr || !head_->loaded() || head_mixed_ == nullptr || head_logits_ == nullptr || T <= 0)
         return;
+    const OnDevice on_device(device_);
     const int64_t N = g_->n_embd;
     for (int h0 = 0; h0 < T; h0 += strata::kernels::kFusedGrMaxT) {
         const int HT = std::min(T - h0, strata::kernels::kFusedGrMaxT);
@@ -4696,7 +4711,9 @@ void Verifier::ensure_head_logits(int T) {
                                      head_logits_ + (size_t) h0 * (size_t) n_vocab_,
                                      (int) N, (int) n_vocab_, HT, cs_);
     }
-    head_bitplane_used_ = false;
+    if (sync) (void) cudaStreamSynchronize(cs_);
+    head_bitplane_pending_ = false;
+#endif
 }
 
 bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int32_t extra_id, std::FILE* out,
@@ -4720,10 +4737,7 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
         err = "window_logprobs: no head logits for this window";
         return false;
     }
-    if (head_bitplane_used_) {
-        ensure_head_logits(T);
-        (void) cudaStreamSynchronize(cs_);
-    }
+    ensure_head_logits(T, true);
     ensure_full_logits(T, true);
     // run() synchronized cs_ before returning, so the head of this window is complete
     std::vector<float> h((size_t) T * (size_t) n_vocab_);
@@ -4942,7 +4956,8 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 }
 
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
-    cudaGraphExec_t& ex = exec_bm_[bkey(rows, S, hbase)];
+    const auto key = bkey(rows, S, hbase, staging_deferred_);
+    cudaGraphExec_t& ex = exec_bm_[key];
     if (ex != nullptr) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin batch capture failed";
@@ -4963,9 +4978,10 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
         err = !ok ? rerr : std::string("verify: end batch capture: ") + cudaGetErrorString(ce);
         return false;
     }
-    const bool made = instantiate_evicting(ex, graph, bkey(rows, S, hbase), "verify: batch instantiate: ", err);
+    const bool made = instantiate_evicting(ex, graph, key, "verify: batch instantiate: ", err);
     cudaGraphDestroy(graph);
     if (!made) return false;
+    head_bitplane_bm_[key] = head_bitplane_used_;
     if (cudaGraphUpload(ex, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess)
         (void) cudaGetLastError();   // only a warm-up: the first launch uploads it (see capture)
     std::string list;
@@ -5135,7 +5151,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
         const char* v = std::getenv("STRATA_BATCH_DC_DIRECT");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
-    const auto key = bkey(rows, S, hbase);
+    const auto key = bkey(rows, S, hbase, true);
     cudaGraphExec_t& sex = save_bm_[key];
     cudaGraphExec_t& cex = dcommit_bm_[key];
     if ((dc_dir_env || sex != nullptr) && cex != nullptr) return true;
@@ -5369,14 +5385,16 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     const bool staged = stage_batch(rows, S, hbase, tokens, pos, err);
     staging_deferred_ = false;
     if (!staged || !capture_deferred(rows, S, hbase, err)) return false;
-    const auto key = bkey(rows, S, hbase);
+    const auto key = bkey(rows, S, hbase, true);
     static const bool dc_dir_env = [] {
         const char* v = std::getenv("STRATA_BATCH_DC_DIRECT");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
+    split_logits_materialized_ = false;
     cudaError_t le = cudaGraphLaunch(exec_bm_[key], cs_);
     if (le == cudaSuccess && !dc_dir_env) le = cudaGraphLaunch(save_bm_[key], cs_);   // the rows the commit replays, kept for it
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
+    head_bitplane_pending_ = head_bitplane_bm_[key];
     (void) cudaStreamQuery(cs_);
     b_k_ = 0;
     b_steps_ = le_ - lb_;
@@ -5389,7 +5407,7 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
 bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* keep, const int32_t* tokens,
                                  const int64_t* pos, std::string& err) {
     const OnDevice on_device(device_);
-    auto key = bkey(rows, S, hbase);
+    auto key = bkey(rows, S, hbase, true);
     auto it = dcommit_bm_.find(key);
     if (it == dcommit_bm_.end() || it->second == nullptr) {
         key.back() ^= 1;   // ar_off_ may have toggled between launch and deferred commit; commit graph is identical
@@ -5445,6 +5463,7 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
     if (old->second) cudaGraphExecDestroy(old->second);
     exec_bm_.erase(old);
     bm_used_.erase(old_key);
+    head_bitplane_bm_.erase(old_key);
     auto commit_old = commit_bm_.find(old_key);
     if (commit_old != commit_bm_.end()) {
         if (commit_old->second) cudaGraphExecDestroy(commit_old->second);
@@ -5681,7 +5700,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     refresh_ar();
     // --batch-mtp only (limit 0 = 0.1.39: no eviction): slot rotation creates new layouts; bound the captured graph
     // pairs, evicting the least recently used layout.  Without a limit the same eviction frees VRAM for a capture.
-    const auto key = bkey(rows, S, hbase);
+    const auto key = bkey(rows, S, hbase, staging_deferred_);
     bool evicted = false;
     if (batch_graph_limit_ > 0 && exec_bm_.find(key) == exec_bm_.end() && exec_bm_.size() >= batch_graph_limit_ &&
         !evict_batch_graph(key, evicted, err))
@@ -5788,8 +5807,10 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
-    const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
+    const auto b_key = bkey(rows, S, 0);
+    const cudaError_t le = cudaGraphLaunch(exec_bm_[b_key], cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
+    head_bitplane_pending_ = head_bitplane_bm_[b_key];
     (void) cudaStreamQuery(cs_);
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
@@ -6024,6 +6045,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
         const int r = slot_row_draw(S, t, sp, hist, hlen, hrows, err);
         if (r < 0) return false;
         if (r == 0) continue;
+        ensure_head_logits(S, false);
         ensure_full_logits(S, false);
         strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hlen, sp, m_out_ + t, cs_);
         any = true;
@@ -6041,10 +6063,12 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
-    cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, base)], cs_);
+    const auto b_key = bkey(rows, S, base);
+    cudaError_t le = cudaGraphLaunch(exec_bm_[b_key], cs_);
     if (le == cudaSuccess && !batch_self_commits(rows, S))   // (else the window has kept its rows itself)
-        le = cudaGraphLaunch(commit_bm_[bkey(rows, S, base)], cs_);   // right behind it: every row is kept
+        le = cudaGraphLaunch(commit_bm_[b_key], cs_);   // right behind it: every row is kept
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
+    head_bitplane_pending_ = head_bitplane_bm_[b_key];
     (void) cudaStreamQuery(cs_);
     if (ple_stage())   // the host's side of the commit (the hash's last two tokens)
         for (int t = 0; t < S; ++t) {
@@ -6220,7 +6244,7 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
 #endif
     if (h_nf_ != nullptr) {
         const volatile uint32_t* f = h_nf_;
-        for (int t = 0; t < T && t < strata::kernels::kVerifyMaxT; ++t)
+        for (int t = 0; t < T && t < strata::kernels::kVerifyLongT; ++t)
             for (int b = 0; b < strata::kernels::kNonfiniteBlocks; ++b)
                 if (f[t * strata::kernels::kNonfiniteBlocks + b] != 0) { nf_mask_ |= 1u << t; break; }
     }
@@ -6255,7 +6279,8 @@ bool Verifier::copy_logits(int t, float* host) const {
     return strata::metal_engine::window_copy_logits(metal_, t, host);
 #endif
     if (next_ != nullptr) return next_->copy_logits(t, host);   // a layer split: the head is on the last stage
-    if (head_logits_ == nullptr || host == nullptr || t < 0 || n_vocab_ <= 0) return false;
+    if (head_logits_ == nullptr || host == nullptr || t < 0 || t >= last_t_ || n_vocab_ <= 0) return false;
+    ensure_head_logits(last_t_, true);
     ensure_full_logits(last_t_, true);
     return cudaMemcpy(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float),
                       cudaMemcpyDeviceToHost) == cudaSuccess;
@@ -6269,8 +6294,10 @@ bool Verifier::row_logprobs(int t, int32_t token, int top_k, const std::vector<i
     return false;
 #else
     if (next_ != nullptr) return next_->row_logprobs(t, token, top_k, allowed, lse, tok_logit, top_out, allowed_out);
-    if (head_logits_ == nullptr || t < 0 || n_vocab_ <= 0 || top_k < 0 || top_k > 24 || allowed.size() > 256) return false;
+    if (head_logits_ == nullptr || t < 0 || t >= last_t_ || n_vocab_ <= 0 || top_k < 0 || top_k > 24 || allowed.size() > 256) return false;
     const OnDevice on_device(device_);
+    ensure_head_logits(last_t_, false);
+    ensure_full_logits(last_t_, false);
     struct LpBuf {
         std::mutex mu;
         strata::kernels::RowLogprobOut* out = nullptr;
@@ -6464,6 +6491,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+    head_bitplane_pending_ = ar_off_ ? head_bitplane_exec_nr_[sl][T] : head_bitplane_exec_[sl][T];
     if (fl_prof_) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
     if (cudaEventRecord(ev_done_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
     (void) cudaStreamQuery(cs_);   // WDDM: submit now
@@ -6602,6 +6630,7 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     const int T = fl_T_;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+        ensure_head_logits(T, false);
         ensure_full_logits(T, false);   // run()'s host-side sampling, Philox(seed, pos0 + t)
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) last_pos0_;

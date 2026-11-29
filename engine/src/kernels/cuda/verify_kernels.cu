@@ -1100,7 +1100,7 @@ __global__ void row_logprobs_gpu_kernel(const float* __restrict__ logits, int n_
     int bi = n_vocab;
     for (int v = tid; v < n_vocab; v += 1024) {
         const float s = logits[v];
-        if (s > bv) { bv = s; bi = v; }
+        arg_take(s, v, bv, bi);
     }
     reduce_arg(bv, bi);
     if (tid == 0) {
@@ -1141,7 +1141,7 @@ __global__ void row_logprobs_gpu_kernel(const float* __restrict__ logits, int n_
             for (int p = 0; p < j; ++p) skip |= (s_picked[p] == v);
             if (!skip) {
                 const float s = logits[v];
-                if (s > jv) { jv = s; ji = v; }
+                arg_take(s, v, jv, ji);
             }
         }
         reduce_arg(jv, ji);
@@ -1189,7 +1189,6 @@ void argmax_merge_halves(const float* v0, const int32_t* i0, const float* v1, co
     argmax_merge_halves_kernel<<<dim3((unsigned) blocks), 256, 0, (cudaStream_t) stream>>>(
         v0, i0, v1, i1, n_rows, out);
     check("argmax_merge_halves");
-}
 }
 
 uint64_t row_top_prob_scratch_bytes(int n_rows) { return (uint64_t) n_rows * sizeof(TopRow); }

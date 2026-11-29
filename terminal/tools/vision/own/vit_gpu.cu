@@ -16,6 +16,9 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
+#if defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR < 6
+#undef STRATA_VIT_HIPBLASLT
+#endif
 #if defined(STRATA_VIT_HIPBLASLT)
 // hipBLASLt for the matrix products (STRATA_VIT_LT / STRATA_VIT_LT_ATT, off by default): on gfx1151 the package's rocBLAS carries only its generic
 // fallback kernels, and the products took 1.7 to 3.0 times mtmd-HIP's whole picture (RESULTS-OWN-3V.md 12.14, section 14)

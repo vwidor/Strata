@@ -20501,9 +20501,15 @@ int main(int argc, char** argv) {
             }
             if (borrow) {
                 const strata::core::SavedConversation* donor = conversations.find(parked.serial);
-                if (donor == nullptr ||
-                    !strata::core::conversation_snapshot_validate(*donor, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
-                                                                  err)) {
+                bool donor_ok = donor != nullptr && donor->stage_images.size() == stages.size() &&
+                                strata::core::conversation_snapshot_validate(
+                                    *donor, ss, g, use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr,
+                                    err);
+                for (size_t i = 0; donor_ok && i < stages.size(); ++i)
+                    donor_ok = strata::core::conversation_snapshot_validate(
+                        donor->stage_images[i], stages[i]->ss, g,
+                        use_mtp && !mtp_first && i + 1 == stages.size() ? &mtp.kv_state() : nullptr, err);
+                if (!donor_ok) {
                     std::fprintf(stderr, "strata serve: conversation cache: cannot borrow from a parked conversation "
                                          "(%s)\n", err.empty() ? "gone" : err.c_str());
                     borrow = false;
@@ -20866,17 +20872,7 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
-                if (!swapped_parked && strata::core::conversation_snapshot_restore(*incoming, ss, g,
-                        use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err) !=
-                    strata::core::ConversationRestore::restored) {
-                    // Already prevalidated above: a failure here is fatal, never
-                    // permission to decode from a partially restored session.
-                    std::printf("ERR restoring parked conversation: %s\n", err.c_str());
-                    return 1;
-                }
-                    return 1;
-                }
-                if (!stages.empty() && ckpt_threads_env()) {
+                if (!swapped_parked && !stages.empty() && ckpt_threads_env()) {
                     std::vector<std::future<std::string>> futs;
                     futs.reserve(stages.size());
                     for (size_t i = 0; i < stages.size(); ++i) {
@@ -20906,7 +20902,7 @@ int main(int argc, char** argv) {
                         std::printf("ERR restoring parked conversation (%s)\n", stage_err.c_str());
                         return 1;
                     }
-                } else {
+                } else if (!swapped_parked) {
                     if (strata::core::conversation_snapshot_restore(*incoming, ss, g,
                             use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err) !=
                         strata::core::ConversationRestore::restored) {

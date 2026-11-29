@@ -518,7 +518,18 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     } else {
         image.dev_tag = 0;
     }
-    const bool fast_host = park_host_memcpy_on() && st.kv_mode != 0;
+    const bool fast_host = park_host_memcpy_on() && st.kv_mode != 0 && !st.kv_shared &&
+                           st.host_cpu_base != nullptr && st.host_device_base != nullptr &&
+                           st.host_allocation_bytes > 0;
+    auto translate_host_ptr = [&](void* alias, size_t nbytes) -> uint8_t* {
+        if (!fast_host || alias == nullptr) return nullptr;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(st.host_device_base);
+        const uintptr_t ptr = reinterpret_cast<uintptr_t>(alias);
+        if (ptr < base) return nullptr;
+        const size_t off = (size_t) (ptr - base);
+        if (off > st.host_allocation_bytes || nbytes > st.host_allocation_bytes - off) return nullptr;
+        return st.host_cpu_base + off;
+    };
     std::vector<HostCopySpan> host_spans;
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
@@ -526,7 +537,8 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
-        if (fast_host && i < 4) {
+        uint8_t* const host_src = (fast_host && i < 4) ? translate_host_ptr(src[i], sizes[i]) : nullptr;
+        if (fast_host && i < 4 && (sizes[i] == 0 || host_src != nullptr)) {
             if (sizes[i] > keep && src[i] == nullptr) { error = "conversation snapshot: missing state buffer"; return false; }
             const bool trace = park_trace_on();
             const auto t1 = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -537,7 +549,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                 kv_save_trace().resize_faults += conversation_trace::thread_minflt() - rf0;
             }
             if (sizes[i] > keep && !dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
-                    host_spans.push_back({p, static_cast<const uint8_t*>(src[i]) + at, n});
+                    host_spans.push_back({p, host_src + at, n});
                     return true;
                 })) return false;
             if (reused_bytes) *reused_bytes += keep;
@@ -798,20 +810,37 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
                     })) return false;
         return refresh_residency(st, g, upto, error);
     }
-    if (park_host_memcpy_on() && st.kv_mode != 0) {
-        std::vector<HostCopySpan> host_spans;
+    if (park_host_memcpy_on() && st.kv_mode != 0 && !st.kv_shared &&
+        st.host_cpu_base != nullptr && st.host_device_base != nullptr && st.host_allocation_bytes > 0) {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(st.host_device_base);
+        std::array<uint8_t*, 4> host_dst{};
+        bool all_host = true;
         for (size_t i = 0; i < 4; ++i) {
-            if (src[i]->size() > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
-            if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                    host_spans.push_back({static_cast<uint8_t*>(dst[i]) + at, p, n});
-                    return true;
-                })) return false;
+            if (src[i]->size() == 0) continue;
+            if (!dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
+            const uintptr_t ptr = reinterpret_cast<uintptr_t>(dst[i]);
+            if (ptr < base || (size_t) (ptr - base) > st.host_allocation_bytes ||
+                src[i]->size() > st.host_allocation_bytes - (size_t) (ptr - base)) {
+                all_host = false;
+                break;
+            }
+            host_dst[i] = st.host_cpu_base + (size_t) (ptr - base);
         }
-        parallel_host_memcpy(host_spans);
-        if (!src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
-            })) return false;
-        return refresh_residency(st, g, upto, error);
+        if (all_host) {
+            std::vector<HostCopySpan> host_spans;
+            for (size_t i = 0; i < 4; ++i) {
+                if (src[i]->size() == 0) continue;
+                if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                        host_spans.push_back({host_dst[i] + at, p, n});
+                        return true;
+                    })) return false;
+            }
+            parallel_host_memcpy(host_spans);
+            if (!src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                    return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
+                })) return false;
+            return refresh_residency(st, g, upto, error);
+        }
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
@@ -850,20 +879,37 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
                     })) return false;
         return refresh_residency(st, g, upto, error);
     }
-    if (park_host_memcpy_on() && st.kv_mode != 0) {
-        std::vector<HostCopySpan> host_spans;
+    if (park_host_memcpy_on() && st.kv_mode != 0 && !st.kv_shared &&
+        st.host_cpu_base != nullptr && st.host_device_base != nullptr && st.host_allocation_bytes > 0) {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(st.host_device_base);
+        std::array<uint8_t*, 4> host_dst{};
+        bool all_host = true;
         for (size_t i = 0; i < 4; ++i) {
-            if (sizes[i] > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
-            if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
-                    host_spans.push_back({static_cast<uint8_t*>(dst[i]) + at, p, n});
-                    return true;
-                })) return false;
+            if (sizes[i] == 0) continue;
+            if (!dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
+            const uintptr_t ptr = reinterpret_cast<uintptr_t>(dst[i]);
+            if (ptr < base || (size_t) (ptr - base) > st.host_allocation_bytes ||
+                sizes[i] > st.host_allocation_bytes - (size_t) (ptr - base)) {
+                all_host = false;
+                break;
+            }
+            host_dst[i] = st.host_cpu_base + (size_t) (ptr - base);
         }
-        parallel_host_memcpy(host_spans);
-        if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
-                return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
-            })) return false;
-        return refresh_residency(st, g, upto, error);
+        if (all_host) {
+            std::vector<HostCopySpan> host_spans;
+            for (size_t i = 0; i < 4; ++i) {
+                if (sizes[i] == 0) continue;
+                if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+                        host_spans.push_back({host_dst[i] + at, p, n});
+                        return true;
+                    })) return false;
+            }
+            parallel_host_memcpy(host_spans);
+            if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
+                    return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
+                })) return false;
+            return refresh_residency(st, g, upto, error);
+        }
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {

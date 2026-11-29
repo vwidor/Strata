@@ -56,14 +56,36 @@ int main(int argc, char** argv) {
     std::mt19937 rng(6776);
     std::normal_distribution<float> nd(0.f, 1.f);
     size_t total_bad = 0;
-    struct Cfg { int64_t T; int ldx; bool lo, f16; };
-    const Cfg cfgs[] = {{1, D, false, false},    {7, D, true, false},     {64, D, false, true},   {1000, D, true, true},
-                        {4097, D, false, false}, {4097, D + 64, true, false}, {257, D + 1, false, false}, {257, D + 1, true, true}};
+    struct Cfg { int64_t T; int ldx; bool lo, f16, bo_f16; };
+    const Cfg cfgs[] = {{1, D, false, false, false},    {7, D, true, false, false},     {64, D, false, true, false},   {1000, D, true, true, false},
+                        {4097, D, false, false, false}, {4097, D + 64, true, false, false}, {257, D + 1, false, false, false}, {257, D + 1, true, true, false},
+                        {64, D, false, true, true},     {1000, D, true, true, true},    {257, D + 1, false, true, true}};
     for (const Cfg& c : cfgs) {
         const int64_t T = c.T;
         std::vector<float> R0((size_t) T * D), bo((size_t) T * N), inj((size_t) T * HC), w((size_t) HC * N);
         for (auto& v : R0) v = nd(rng) * (1.0f + 3.0f * (rng() % 7 == 0));
-        for (auto& v : bo) v = nd(rng);
+        if (c.bo_f16) {
+            // STRATA_PF_F16_OUT=1 layout: row t occupies N uint16 half values at stride 2*N uint16 (= N floats),
+            // with sentinel non-zero padding in the second half to catch any FP32 float4 misread.
+            std::vector<uint16_t> bo16((size_t) T * 2 * N, 0x7c00u);
+            for (int64_t t = 0; t < T; ++t) {
+                for (int d = 0; d < N; ++d) {
+                    const float fv = nd(rng);
+                    uint32_t fb = 0;
+                    std::memcpy(&fb, &fv, 4);
+                    const uint32_t sgn = (fb >> 16) & 0x8000u;
+                    const int exp = (int) ((fb >> 23) & 0xffu) - 127 + 15;
+                    const uint32_t mant = (fb >> 13) & 0x3ffu;
+                    uint16_t h = (uint16_t) sgn;
+                    if (exp >= 31) h = (uint16_t) (sgn | 0x7bffu);
+                    else if (exp > 0) h = (uint16_t) (sgn | ((uint32_t) exp << 10) | mant);
+                    bo16[(size_t) t * 2 * N + (size_t) d] = h;
+                }
+            }
+            std::memcpy(bo.data(), bo16.data(), bo.size() * sizeof(float));
+        } else {
+            for (auto& v : bo) v = nd(rng);
+        }
         for (auto& v : inj) v = nd(rng) * 2.0f;
         for (auto& v : w) v = 0.5f + 0.2f * nd(rng);
         Dev<float> dRa, dRb, dbo, dinj, dw, drsa, drsb;
@@ -77,17 +99,17 @@ int main(int argc, char** argv) {
         cudaMemset(dxa.p, 0, xn_n * 2); cudaMemset(dxb.p, 0, xn_n * 2); cudaMemset(dla.p, 0, xn_n * 2); cudaMemset(dlb.p, 0, xn_n * 2);
         cudaMemset(drsa.p, 0, (size_t) T * HC * 4); cudaMemset(drsb.p, 0, (size_t) T * HC * 4);
         // reference: the two kernels
-        strata::prefill::gr_write(dRa.p, dbo.p, dinj.p, HC, T, s);
+        strata::prefill::gr_write(dRa.p, dbo.p, dinj.p, HC, T, s, c.bo_f16);
         strata::prefill::gr_norm_rs(dRa.p, dw.p, 1e-6f, drsa.p, dxa.p, T, s, c.lo ? dla.p : nullptr, c.ldx, c.f16);
         // fused
-        strata::prefill::gr_write_norm_rs(dRb.p, dbo.p, dinj.p, HC, dw.p, 1e-6f, drsb.p, dxb.p, T, s, c.lo ? dlb.p : nullptr, c.ldx, c.f16);
-        cudaStreamSynchronize(s);
-        const cudaError_t e = cudaGetLastError();
+        strata::prefill::gr_write_norm_rs(dRb.p, dbo.p, dinj.p, HC, dw.p, 1e-6f, drsb.p, dxb.p, T, s, c.lo ? dlb.p : nullptr, c.ldx, c.f16, c.bo_f16);
+        const cudaError_t se = cudaStreamSynchronize(s);
+        const cudaError_t e = se != cudaSuccess ? se : cudaGetLastError();
         if (e != cudaSuccess) { std::printf("FAIL: %s\n", cudaGetErrorString(e)); return 2; }
         size_t bad = diff(dRa.down(), dRb.down(), "R", T, c.ldx, c.lo, c.f16) + diff(drsa.down(), drsb.down(), "rs", T, c.ldx, c.lo, c.f16) +
                      diff(dxa.down(), dxb.down(), "xn16", T, c.ldx, c.lo, c.f16);
         if (c.lo) bad += diff(dla.down(), dlb.down(), "xn16_lo", T, c.ldx, c.lo, c.f16);
-        std::printf("T=%-5lld ldx=%-6d lo=%d f16=%d  %s\n", (long long) T, c.ldx, (int) c.lo, (int) c.f16, bad ? "DIFFERS" : "identical");
+        std::printf("T=%-5lld ldx=%-6d lo=%d f16=%d bo_f16=%d  %s\n", (long long) T, c.ldx, (int) c.lo, (int) c.f16, (int) c.bo_f16, bad ? "DIFFERS" : "identical");
         total_bad += bad;
         if (bench && T == 4097 && c.ldx == D) {
             cudaEvent_t e0, e1;

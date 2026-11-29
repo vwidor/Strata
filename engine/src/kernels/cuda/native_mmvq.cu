@@ -672,7 +672,7 @@ __device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __res
 // P2: __vsubss4(x, 0x20202020) for bytes of x in [0, 63] (Q6_K's codes, so nothing saturates): x | 0x80 is x + 0x80 per
 // byte, minus 0x20 never borrows (0x60..0x9f), and the xor takes the 0x80 back: the same int8 bytes, 2 instructions
 // instead of emulated saturating byte subtract on gfx906 / sm_80+.
-__device__ __forceinline__ int sub32_bytes(int x) { return (x + 0x60606060) ^ 0x80808080; }
+__device__ __forceinline__ int sub32_bytes(int x) { return static_cast<int>((static_cast<uint32_t>(x) + 0x60606060u) ^ 0x80808080u); }
 // q6_q8_dot_impl with the two scales already in registers (#6526: shared by Q6KTraits on CUDA & HIP and by
 // CUDA's interleaved kernels): the same expression in the same order
 __device__ __forceinline__ float q6_q8_dot_sc(int vl, int vh, const int* __restrict__ u, int sc0, int sc1, float d,
@@ -682,9 +682,9 @@ __device__ __forceinline__ float q6_q8_dot_sc(int vl, int vh, const int* __restr
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int sc = scs[i];
-        const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
-        const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-        const int vi = __vsubss4(vil | vih, 0x20202020);
+        const uint32_t vil = (static_cast<uint32_t>(vl) >> (4 * i)) & 0x0f0f0f0fu;
+        const uint32_t vih = ((static_cast<uint32_t>(vh) >> (4 * i)) << 4) & 0x30303030u;
+        const int vi = __vsubss4(static_cast<int>(vil | vih), 0x20202020);
         sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
     }
     return d * sumf;
@@ -4010,7 +4010,7 @@ bool native_q8_0_packed_inplace() {
 
 bool native_q8_0_packed_eligible(int n_in, int n_out) {
     if (q8_sm60_on()) return n_in >= 128 && n_in % 32 == 0 && n_out > 0;   // the Pascal kernel takes any of them
-    if (native_q8_0_packed_inplace()) return n_in >= 512 && n_in % 32 == 0 && n_out >= 512;
+    if (native_q8_0_packed_inplace() && n_in >= 512 && n_in % 32 == 0 && n_out >= 512) return true;
     if (q8_inplace_on() && native_q8_0_inplace_eligible(n_in, n_out)) return true;
     return q8_packed_shape(n_in, n_out);
 }
@@ -4882,7 +4882,17 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     // up to T=16 in a single coalesced smem-staged weight pass using mma.m16n8k32/k16.
     if (n_out >= 1024 && ncols >= dense_i8_tc_min_t() && ncols <= 16 &&
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
-        if (dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        bool inplace_packed = false;
+        if (ggml_type == 8) {
+            const auto& reg = q8_packed_registry();
+            const auto it = reg.find(weights);
+            if (it != reg.end() && static_cast<const void*>(it->second.qs) == weights) inplace_packed = true;
+        } else if (ggml_type == 14) {
+            const auto& reg = q6_packed_registry();
+            const auto it = reg.find(weights);
+            if (it != reg.end() && !it->second.owned) inplace_packed = true;
+        }
+        if (!inplace_packed && dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
             strata::dispatch::kernel(strata::dispatch::kDense, 30, ggml_type, n_in, n_out, ncols);
             return;
         }
@@ -5404,7 +5414,16 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
     case 23: launch_il_rows<IlIQ4XS>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
     case 12: launch_il_rows<IlQ4K>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
     case 13: launch_il_rows<IlQ5K>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
-    case 14: launch_il_rows<IlQ6K>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
+    case 14: {
+        const auto& q6reg = q6_packed_registry();
+        const auto it = q6reg.find(weights);
+        if (it != q6reg.end() && !it->second.owned) {
+            native_q6_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+            return;
+        }
+        launch_il_rows<IlQ6K>(r, weights, x_il, y, n_in, n_out, ncols, s);
+        break;
+    }
     case 11: launch_il_rows<IlQ3K>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
     }
     launch_check();

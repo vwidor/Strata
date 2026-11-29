@@ -471,9 +471,17 @@ struct State {
                 p_wsf = w_sf;
             }
             bool ok_w = false;
+            bool q8_inplace_packed = false;
+            if (w_type == 8 && w_key != nullptr) {
+                const int8_t* qs = nullptr;
+                if (strata::kernels::native_q8_0_packed_lookup(w_key, &qs, nullptr, nullptr, nullptr) &&
+                    static_cast<const void*>(qs) == w_key) {
+                    q8_inplace_packed = true;
+                }
+            }
             if (w16_ready != nullptr) {
                 ok_w = quantize_16(w16_ready, w_is_bf16, (int) N, (int) K, p_wfp8, p_wsf, s);
-            } else if (direct_dequant_to_mxfp8(w_type, w_key, (int) N, (int) K, p_wfp8, p_wsf, s)) {
+            } else if (!q8_inplace_packed && direct_dequant_to_mxfp8(w_type, w_key, (int) N, (int) K, p_wfp8, p_wsf, s)) {
                 ok_w = true;
             } else if (dequant_fn != nullptr && dequant_buf != nullptr && dequant_fn(dequant_ctx, dequant_buf)) {
                 ok_w = quantize_16(dequant_buf, false, (int) N, (int) K, p_wfp8, p_wsf, s);
