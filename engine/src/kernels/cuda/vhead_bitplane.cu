@@ -35,19 +35,27 @@
 
 namespace strata::kernels {
 
+// Contiguous 2-superblock Stage-1 block for gfx906 in-place bit-plane Q6_K:
+//   2 * (128 u4 + 16 sc + 2 d) = 292 B (4-byte aligned, 1 HBM2 DRAM row, 1 base pointer!)
+//   Followed by Plane 1: r2[nb * 64] (128 B per pair). Total = 420 B == 2 * 210 B (+0 B weight VRAM!).
+struct alignas(4) Q6KStage1Pair {
+    int u4[64];       // [0..31] = sb0 (128 B), [32..63] = sb1 (128 B)
+    int8_t sc[32];    // [0..15] = sb0 (16 B),  [16..31] = sb1 (16 B)
+    uint16_t d[2];    // [0]     = sb0 (2 B),   [1]      = sb1 (2 B)
+};
+static_assert(sizeof(Q6KStage1Pair) == 292, "Q6KStage1Pair must be exactly 292 bytes");
+
 struct BitplaneHeadHandle {
     int type = 0;            // 8 = Q8_0, 14 = Q6_K
     int n_in = 0;
     int n_out = 0;
-    int n_tiles = 0;         // sm_80+: (n_out + 15) / 16; gfx906: (n_out + 3) / 4
+    int n_tiles = 0;         // sm_80+: (n_out + 15) / 16; gfx906: (n_out + 1) / 2
     int nb32 = 0;            // n_in / 32
     int n_scales = 0;        // Q8_0: n_in / 32; Q6_K: n_in / 16
-    bool inplace_q6k = false;  // gfx906 zero-extra-VRAM in-place [u4][r2][sc][d]
+    bool inplace_q6k = false;  // gfx906 zero-extra-VRAM in-place [Stage1Pair (292 B)][r2]
     const void* raw_w = nullptr;
-    const int* bp_u4 = nullptr;      // gfx906 in-place u4 plane (inside raw_w)
-    const int* bp_r2 = nullptr;      // gfx906 in-place r2 plane (inside raw_w)
-    const int8_t* bp_sc = nullptr;   // gfx906 in-place scales plane (inside raw_w)
-    const half* bp_d = nullptr;      // gfx906 in-place d plane (inside raw_w)
+    const Q6KStage1Pair* bp_s1 = nullptr; // gfx906 in-place contiguous Stage-1 pair plane (inside raw_w)
+    const int* bp_r2 = nullptr;      // gfx906 in-place r2 plane (inside raw_w, only read by Stage 2 / full logits)
     void* hi_tiled = nullptr;      // Q8_0: uint2[n_tiles * nb32 * 32]; Q6_K: uint32_t[n_tiles * n_scales * 32]
     uint16_t* d_tiled = nullptr;   // uint16_t[n_tiles * n_scales * 16]
     float* rho = nullptr;          // float[n_out] exact residual L2 norm * (1 + safety)
@@ -745,14 +753,14 @@ __global__ void __launch_bounds__(64) vhead_prep_gfx906_kernel(
     }
 }
 
-template <int NCOLS>
+// Exact K-tiled Stage 1 kernel on contiguous 292-byte Q6KStage1Pair (TILE_SB=2 = 1 pair/iter, ~50 VGPRs = 4 waves/SIMD!).
+// Reads ONLY Plane 0 (30.5% smaller than Q6_K, single contiguous HBM2 row, 4-byte aligned, zero qh/r2 loads, zero s61).
+template <int NCOLS, int R>
 __launch_bounds__(256)
-__global__ void vhead_stage1_gfx906_q6k_kernel(
-    const int* __restrict__ u4_pl, const int8_t* __restrict__ sc_pl, const half* __restrict__ d_pl,
+__global__ void vhead_stage1_gfx906_q6k_ktiled_kernel(
+    const Q6KStage1Pair* __restrict__ s1_pl,
     const float* __restrict__ rho, const Q81Block* __restrict__ x, const float* __restrict__ x_norm,
     int n_in, int n_out, int n_tiles, int32_t* __restrict__ d_max_lo, float* __restrict__ d_tile_hi) {
-    constexpr int R = 4;
-    constexpr int BPIW = 2;
     constexpr int TILE_Q8 = 16;
     __shared__ int sxq[NCOLS][TILE_Q8][8];
     __shared__ float sxd_h[NCOLS][TILE_Q8];
@@ -763,26 +771,26 @@ __global__ void vhead_stage1_gfx906_q6k_kernel(
     const int wave = tid >> 6;
     const int tile = (int) blockIdx.x * 4 + wave;
     const int row0 = tile * R;
-    const int nb = n_in >> 8;
+    const int np_row = n_in >> 9;   // (n_in / 256) / 2
     const int x_stride = n_in >> 5;
     const int iqs = lane & 31;
     const int sub_blk = lane >> 5;
     const int bq8_offset = sub_blk * 8 + 4 * (iqs >> 4) + ((iqs & 15) >> 3);
-    const int scale_offset = 8 * (iqs >> 4) + ((iqs & 15) >> 2);
+    const int scale_offset = sub_blk * 16 + 8 * (iqs >> 4) + ((iqs & 15) >> 2);
+    const int u4_off = sub_blk * 32 + iqs;
     const int q_lane = iqs & 7;
 
     if (tid < NCOLS) s_xnorm[tid] = x_norm[tid];
 
     float tmp[NCOLS][R] = {};
-    for (int kbx0 = 0; kbx0 < nb; kbx0 += BPIW) {
-        const int kby0 = kbx0 * 8;
-        const int nb_tile = min(TILE_Q8, x_stride - kby0);
-        const int total_q = NCOLS * nb_tile * 4;
+    for (int kp = 0; kp < np_row; ++kp) {
+        const int kby0 = kp * 16;
+        const int total_q = NCOLS * TILE_Q8 * 4;
         for (int idx = tid; idx < total_q; idx += 256) {
             const int q = idx & 3;
             const int b = idx >> 2;
-            const int j = b / nb_tile;
-            const int bl = b - j * nb_tile;
+            const int j = b >> 4;
+            const int bl = b & 15;
             const Q81Block& bx = x[(size_t) j * x_stride + kby0 + bl];
             const int* src = reinterpret_cast<const int*>(bx.qs);
             sxq[j][bl][q] = src[q];
@@ -790,19 +798,18 @@ __global__ void vhead_stage1_gfx906_q6k_kernel(
             if (q == 0) sxd_h[j][bl] = 0.5f * __low2float(bx.ds);
         }
         __syncthreads();
-        const int kbx = kbx0 + sub_blk;
-        if (row0 < n_out && kbx < nb) {
+        if (row0 < n_out) {
 #pragma unroll
             for (int i = 0; i < R; ++i) {
                 if (row0 + i < n_out) {
-                    const size_t block = (size_t) (row0 + i) * nb + kbx;
-                    const uint32_t vl = (uint32_t) __ldg(u4_pl + block * 32 + iqs);
+                    const Q6KStage1Pair* sp = s1_pl + (size_t) (row0 + i) * np_row + kp;
+                    const uint32_t vl = (uint32_t) __ldg(sp->u4 + u4_off);
                     // Exact signed int8_t bytes (8*u4 - 61) in [-61, +59]: zero cross-byte carry, zero s61 DP4A!
                     const int w0 = (int) ((((vl & 0x0f0f0f0fu) << 3) + 0x43434343u) ^ 0x80808080u);
                     const int w1 = (int) ((((vl >> 1) & 0x78787878u) + 0x43434343u) ^ 0x80808080u);
-                    const float d = __half2float(d_pl[block]);
-                    const float ds0 = d * (float) sc_pl[block * 16 + scale_offset];
-                    const float ds1 = d * (float) sc_pl[block * 16 + scale_offset + 4];
+                    const float d = __half2float(__ushort_as_half(sp->d[sub_blk]));
+                    const float ds0 = d * (float) sp->sc[scale_offset];
+                    const float ds1 = d * (float) sp->sc[scale_offset + 4];
 #pragma unroll
                     for (int j = 0; j < NCOLS; ++j) {
                         const int u0 = sxq[j][bq8_offset][q_lane];
@@ -820,10 +827,17 @@ __global__ void vhead_stage1_gfx906_q6k_kernel(
     }
     if (tile >= n_tiles) return;
 
-    const float rho_lane = (lane < R && row0 + lane < n_out) ? rho[row0 + lane] : 0.0f;
     float rhos[R];
+    if constexpr (R == 1) {
+        rhos[0] = rho[row0];
+    } else if constexpr (R == 2) {
+        rhos[0] = rho[row0];
+        rhos[1] = (row0 + 1 < n_out) ? rho[row0 + 1] : 0.0f;
+    } else {
+        const float rho_lane = (lane < R && row0 + lane < n_out) ? rho[row0 + lane] : 0.0f;
 #pragma unroll
-    for (int i = 0; i < R; ++i) rhos[i] = __shfl(rho_lane, i, 64);
+        for (int i = 0; i < R; ++i) rhos[i] = __shfl(rho_lane, i, 64);
+    }
 
 #pragma unroll
     for (int j = 0; j < NCOLS; ++j) {
@@ -854,120 +868,82 @@ __global__ void vhead_stage1_gfx906_q6k_kernel(
     }
 }
 
-// High-occupancy K-tiled LDS Stage 1 kernel (R=2 rows/wave64 -> <=60 VGPRs = 4 waves/SIMD = 100% occupancy).
-// Stages TILE_SB=10 superblocks (all 2560 elems = 1 barrier!) for NCOLS<=4 and TILE_SB=6 (2 K-tiles = 3 barriers!) for NCOLS=5..8.
+// Single-barrier full-X LDS Stage 1 kernel for small T (NCOLS=1..2, R=1 row/wave64, <=40 VGPRs = 4 waves/SIMD!).
 template <int NCOLS>
 __launch_bounds__(256)
-__global__ void vhead_stage1_gfx906_q6k_ldsr2_kernel(
-    const int* __restrict__ u4_pl, const int8_t* __restrict__ sc_pl, const half* __restrict__ d_pl,
+__global__ void vhead_stage1_gfx906_q6k_fullx_r1_kernel(
+    const Q6KStage1Pair* __restrict__ s1_pl,
     const float* __restrict__ rho, const Q81Block* __restrict__ x, const float* __restrict__ x_norm,
     int n_in, int n_out, int n_tiles, int32_t* __restrict__ d_max_lo, float* __restrict__ d_tile_hi) {
-    constexpr int R = 2;
-    constexpr int TILE_SB = (NCOLS <= 4) ? 10 : 6;
-    constexpr int TILE_Q8 = TILE_SB * 8;
-    __shared__ int sxq[NCOLS][TILE_Q8][8];
-    __shared__ float sxd_h[NCOLS][TILE_Q8];
-    __shared__ float s_xnorm[NCOLS];
+    extern __shared__ int smem_raw[];
+    const int x_stride = n_in >> 5;
+    int* sxq = smem_raw;                                         // [NCOLS * x_stride * 8]
+    float* sxd_h = reinterpret_cast<float*>(sxq + NCOLS * x_stride * 8);   // [NCOLS * x_stride]
 
     const int tid = (int) threadIdx.x;
     const int lane = tid & 63;
     const int wave = tid >> 6;
-    const int tile = (int) blockIdx.x * 4 + wave;
-    const int row0 = tile * R;
-    const int nb = n_in >> 8;
-    const int x_stride = n_in >> 5;
+    const int row = (int) blockIdx.x * 4 + wave;
+    const int np_row = n_in >> 9;
     const int iqs = lane & 31;
     const int sub_blk = lane >> 5;
-    const int bq8_in_sb = 4 * (iqs >> 4) + ((iqs & 15) >> 3);
-    const int scale_offset = 8 * (iqs >> 4) + ((iqs & 15) >> 2);
+    const int bq8_in_pair = sub_blk * 8 + 4 * (iqs >> 4) + ((iqs & 15) >> 3);
+    const int scale_offset = sub_blk * 16 + 8 * (iqs >> 4) + ((iqs & 15) >> 2);
+    const int u4_off = sub_blk * 32 + iqs;
     const int q_lane = iqs & 7;
 
-    if (tid < NCOLS) s_xnorm[tid] = x_norm[tid];
-
-    float tmp[NCOLS][R] = {};
-    for (int kbx0 = 0; kbx0 < nb; kbx0 += TILE_SB) {
-        const int kby0 = kbx0 * 8;
-        const int nb_tile = min(TILE_Q8, x_stride - kby0);
-        const int total_q = NCOLS * nb_tile * 4;
-        for (int idx = tid; idx < total_q; idx += 256) {
-            const int q = idx & 3;
-            const int b = idx >> 2;
-            const int j = b / nb_tile;
-            const int bl = b - j * nb_tile;
-            const Q81Block& bx = x[(size_t) j * x_stride + kby0 + bl];
-            const int* src = reinterpret_cast<const int*>(bx.qs);
-            sxq[j][bl][q] = src[q];
-            sxq[j][bl][q + 4] = src[q + 4];
-            if (q == 0) sxd_h[j][bl] = 0.5f * __low2float(bx.ds);
-        }
-        __syncthreads();
-        if (row0 < n_out) {
-            const int sb_lim = min(TILE_SB, nb - kbx0);
-#pragma unroll 1
-            for (int sb_step = sub_blk; sb_step < sb_lim; sb_step += 2) {
-                const int kbx = kbx0 + sb_step;
-                const int bq8_off = sb_step * 8 + bq8_in_sb;
-#pragma unroll
-                for (int i = 0; i < R; ++i) {
-                    if (row0 + i < n_out) {
-                        const size_t block = (size_t) (row0 + i) * nb + kbx;
-                        const uint32_t vl = (uint32_t) __ldg(u4_pl + block * 32 + iqs);
-                        const int w0 = (int) ((((vl & 0x0f0f0f0fu) << 3) + 0x43434343u) ^ 0x80808080u);
-                        const int w1 = (int) ((((vl >> 1) & 0x78787878u) + 0x43434343u) ^ 0x80808080u);
-                        const float d = __half2float(d_pl[block]);
-                        const float ds0 = d * (float) sc_pl[block * 16 + scale_offset];
-                        const float ds1 = d * (float) sc_pl[block * 16 + scale_offset + 4];
-#pragma unroll
-                        for (int j = 0; j < NCOLS; ++j) {
-                            const int u0 = sxq[j][bq8_off][q_lane];
-                            const int u1 = sxq[j][bq8_off + 2][q_lane];
-                            const float p0 = sxd_h[j][bq8_off] * (float) STRATA_DP4A(w0, u0, 0);
-                            const float p1 = sxd_h[j][bq8_off + 2] * (float) STRATA_DP4A(w1, u1, 0);
-                            tmp[j][i] = fmaf(ds1, p1, fmaf(ds0, p0, tmp[j][i]));
-                            if constexpr (NCOLS >= 4) __builtin_amdgcn_sched_barrier(0);
-                        }
-                        __builtin_amdgcn_sched_barrier(0);
-                    }
-                }
-            }
-        }
-        if (kbx0 + TILE_SB < nb) __syncthreads();
+    const int total_q = NCOLS * x_stride * 4;
+    for (int idx = tid; idx < total_q; idx += 256) {
+        const int q = idx & 3;
+        const int b = idx >> 2;
+        const Q81Block& bx = x[b];
+        const int* src = reinterpret_cast<const int*>(bx.qs);
+        sxq[b * 8 + q] = src[q];
+        sxq[b * 8 + q + 4] = src[q + 4];
+        if (q == 0) sxd_h[b] = 0.5f * __low2float(bx.ds);
     }
-    if (tile >= n_tiles) return;
+    __syncthreads();
+    if (row >= n_out) return;
 
-    const float rho0 = rho[row0];
-    const bool has1 = (row0 + 1 < n_out);
-    const float rho1 = has1 ? rho[row0 + 1] : 0.0f;
+    float tmp[NCOLS] = {};
+    const Q6KStage1Pair* row_p = s1_pl + (size_t) row * np_row;
+    for (int kp = 0; kp < np_row; ++kp) {
+        const Q6KStage1Pair* sp = row_p + kp;
+        const uint32_t vl = (uint32_t) __ldg(sp->u4 + u4_off);
+        const int w0 = (int) ((((vl & 0x0f0f0f0fu) << 3) + 0x43434343u) ^ 0x80808080u);
+        const int w1 = (int) ((((vl >> 1) & 0x78787878u) + 0x43434343u) ^ 0x80808080u);
+        const float d = __half2float(__ushort_as_half(sp->d[sub_blk]));
+        const float ds0 = d * (float) sp->sc[scale_offset];
+        const float ds1 = d * (float) sp->sc[scale_offset + 4];
+        const int b0 = kp * 16 + bq8_in_pair;
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const int jb0 = j * x_stride + b0;
+            const int u0 = sxq[jb0 * 8 + q_lane];
+            const int u1 = sxq[(jb0 + 2) * 8 + q_lane];
+            const float p0 = sxd_h[jb0] * (float) STRATA_DP4A(w0, u0, 0);
+            const float p1 = sxd_h[jb0 + 2] * (float) STRATA_DP4A(w1, u1, 0);
+            tmp[j] = fmaf(ds1, p1, fmaf(ds0, p0, tmp[j]));
+        }
+    }
+    const float rho0 = rho[row];
 #pragma unroll
     for (int j = 0; j < NCOLS; ++j) {
-        const float xn = s_xnorm[j];
-        float ap0 = tmp[j][0];
-        float ap1 = tmp[j][1];
+        const float xn = x_norm[j];
+        float ap = tmp[j];
 #pragma unroll
-        for (int off = 32; off > 0; off >>= 1) {
-            ap0 += __shfl_xor(ap0, off, 64);
-            ap1 += __shfl_xor(ap1, off, 64);
-        }
+        for (int off = 32; off > 0; off >>= 1) ap += __shfl_xor(ap, off, 64);
         if (lane == 0) {
             float tile_lo = -1e30f;
             float tile_hi = -1e38f;
-            if (!isfinite(ap0) || !isfinite(xn)) {
+            if (!isfinite(ap) || !isfinite(xn)) {
                 tile_hi = INFINITY;
             } else {
-                const float rad0 = fmaf(rho0, xn, 1e-4f * fmaxf(1.0f, fabsf(ap0)));
-                tile_lo = fmaxf(tile_lo, ap0 - rad0);
-                tile_hi = fmaxf(tile_hi, ap0 + rad0);
+                const float rad = fmaf(rho0, xn, 1e-4f * fmaxf(1.0f, fabsf(ap)));
+                tile_lo = ap - rad;
+                tile_hi = ap + rad;
             }
-            if (has1) {
-                if (!isfinite(ap1) || !isfinite(xn)) {
-                    tile_hi = INFINITY;
-                } else {
-                    const float rad1 = fmaf(rho1, xn, 1e-4f * fmaxf(1.0f, fabsf(ap1)));
-                    tile_lo = fmaxf(tile_lo, ap1 - rad1);
-                    tile_hi = fmaxf(tile_hi, ap1 + rad1);
-                }
-            }
-            d_tile_hi[(size_t) j * (size_t) n_tiles + (size_t) tile] = tile_hi;
+            d_tile_hi[(size_t) j * (size_t) n_tiles + (size_t) row] = tile_hi;
             if (isfinite(tile_lo) && tile_lo > ordered_to_float(*reinterpret_cast<volatile int32_t*>(d_max_lo + j))) {
                 atomic_max_float(d_max_lo + j, tile_lo);
             }
@@ -975,11 +951,11 @@ __global__ void vhead_stage1_gfx906_q6k_ldsr2_kernel(
     }
 }
 
-// Zero-LDS, zero-barrier Stage 1 kernel (R=2 rows/wave64, X read through L1/L2 cache).
+// Zero-LDS, zero-barrier Stage 1 kernel on contiguous Q6KStage1Pair (R=2 rows/wave64, X via L1/L2).
 template <int NCOLS>
 __launch_bounds__(256)
 __global__ void vhead_stage1_gfx906_q6k_nol_kernel(
-    const int* __restrict__ u4_pl, const int8_t* __restrict__ sc_pl, const half* __restrict__ d_pl,
+    const Q6KStage1Pair* __restrict__ s1_pl,
     const float* __restrict__ rho, const Q81Block* __restrict__ x, const float* __restrict__ x_norm,
     int n_in, int n_out, int n_tiles, int32_t* __restrict__ d_max_lo, float* __restrict__ d_tile_hi) {
     constexpr int R = 2;
@@ -989,39 +965,40 @@ __global__ void vhead_stage1_gfx906_q6k_nol_kernel(
     const int tile = (int) blockIdx.x * 4 + wave;
     const int row0 = tile * R;
     if (row0 >= n_out) return;
-    const int nb = n_in >> 8;
+    const int np_row = n_in >> 9;
     const int x_stride = n_in >> 5;
     const int iqs = lane & 31;
     const int sub_blk = lane >> 5;
-    const int bq8_in_sb = 4 * (iqs >> 4) + ((iqs & 15) >> 3);
-    const int scale_offset = 8 * (iqs >> 4) + ((iqs & 15) >> 2);
+    const int bq8_in_pair = sub_blk * 8 + 4 * (iqs >> 4) + ((iqs & 15) >> 3);
+    const int scale_offset = sub_blk * 16 + 8 * (iqs >> 4) + ((iqs & 15) >> 2);
+    const int u4_off = sub_blk * 32 + iqs;
     const int q_lane = iqs & 7;
     const bool has1 = (row0 + 1 < n_out);
 
     float tmp0[NCOLS] = {};
     float tmp1[NCOLS] = {};
-    for (int kbx = sub_blk; kbx < nb; kbx += 2) {
-        const size_t blk0 = (size_t) row0 * nb + kbx;
-        const uint32_t vl0 = (uint32_t) __ldg(u4_pl + blk0 * 32 + iqs);
+    for (int kp = 0; kp < np_row; ++kp) {
+        const Q6KStage1Pair* sp0 = s1_pl + (size_t) row0 * np_row + kp;
+        const uint32_t vl0 = (uint32_t) __ldg(sp0->u4 + u4_off);
         const int w00 = (int) ((((vl0 & 0x0f0f0f0fu) << 3) + 0x43434343u) ^ 0x80808080u);
         const int w01 = (int) ((((vl0 >> 1) & 0x78787878u) + 0x43434343u) ^ 0x80808080u);
-        const float d0 = __half2float(d_pl[blk0]);
-        const float ds00 = d0 * (float) sc_pl[blk0 * 16 + scale_offset];
-        const float ds01 = d0 * (float) sc_pl[blk0 * 16 + scale_offset + 4];
+        const float d0 = __half2float(__ushort_as_half(sp0->d[sub_blk]));
+        const float ds00 = d0 * (float) sp0->sc[scale_offset];
+        const float ds01 = d0 * (float) sp0->sc[scale_offset + 4];
 
         int w10 = 0, w11 = 0;
         float ds10 = 0.0f, ds11 = 0.0f;
         if (has1) {
-            const size_t blk1 = (size_t) (row0 + 1) * nb + kbx;
-            const uint32_t vl1 = (uint32_t) __ldg(u4_pl + blk1 * 32 + iqs);
+            const Q6KStage1Pair* sp1 = s1_pl + (size_t) (row0 + 1) * np_row + kp;
+            const uint32_t vl1 = (uint32_t) __ldg(sp1->u4 + u4_off);
             w10 = (int) ((((vl1 & 0x0f0f0f0fu) << 3) + 0x43434343u) ^ 0x80808080u);
             w11 = (int) ((((vl1 >> 1) & 0x78787878u) + 0x43434343u) ^ 0x80808080u);
-            const float d1 = __half2float(d_pl[blk1]);
-            ds10 = d1 * (float) sc_pl[blk1 * 16 + scale_offset];
-            ds11 = d1 * (float) sc_pl[blk1 * 16 + scale_offset + 4];
+            const float d1 = __half2float(__ushort_as_half(sp1->d[sub_blk]));
+            ds10 = d1 * (float) sp1->sc[scale_offset];
+            ds11 = d1 * (float) sp1->sc[scale_offset + 4];
         }
 
-        const int kby = kbx * 8 + bq8_in_sb;
+        const int kby = kp * 16 + bq8_in_pair;
 #pragma unroll
         for (int j = 0; j < NCOLS; ++j) {
             const Q81Block& b0 = x[(size_t) j * x_stride + kby];
@@ -1082,8 +1059,7 @@ __global__ void vhead_stage1_gfx906_q6k_nol_kernel(
 
 __launch_bounds__(256)
 __global__ void vhead_stage2_gfx906_q6k_kernel(
-    const int* __restrict__ u4_pl, const int* __restrict__ r2_pl,
-    const int8_t* __restrict__ sc_pl, const half* __restrict__ d_pl,
+    const Q6KStage1Pair* __restrict__ s1_pl, const int* __restrict__ r2_pl,
     const Q81Block* __restrict__ xq, int n_in, int n_out, int n_tiles, int tile_rows,
     const int32_t* __restrict__ d_max_lo, const float* __restrict__ d_tile_hi,
     unsigned long long* __restrict__ d_best, uint32_t* __restrict__ d_nf_flag) {
@@ -1096,13 +1072,15 @@ __global__ void vhead_stage2_gfx906_q6k_kernel(
     const float final_lo = ordered_to_float(d_max_lo[t]);
     const float* th = d_tile_hi + (size_t) t * (size_t) n_tiles;
     const int nb = n_in >> 8;
+    const int np_row = nb >> 1;
     const int nb32 = n_in >> 5;
     const Q81Block* xt = xq + (size_t) t * (size_t) nb32;
 
     const int iqs = lane & 31;
     const int sub_blk = lane >> 5;
     const int bq8_in_sb = 4 * (iqs >> 4) + ((iqs & 15) >> 3);
-    const int scale_offset = 8 * (iqs >> 4) + ((iqs & 15) >> 2);
+    const int scale_offset = sub_blk * 16 + 8 * (iqs >> 4) + ((iqs & 15) >> 2);
+    const int u4_off = sub_blk * 32 + iqs;
     const int vh_shift = 2 * ((iqs & 15) >> 3);
     const int qh_word = 8 * (iqs >> 4) + (iqs & 7);
     const int q_lane = iqs & 7;
@@ -1115,17 +1093,18 @@ __global__ void vhead_stage2_gfx906_q6k_kernel(
         const int r_end = min(r0 + tile_rows, n_out);
         for (int row = r0; row < r_end; ++row) {
             float sum = 0.0f;
-            for (int kbx = sub_blk; kbx < nb; kbx += 2) {
-                const size_t block = (size_t) row * nb + kbx;
-                const int vl = __ldg(u4_pl + block * 32 + iqs);
+            for (int kp = 0; kp < np_row; ++kp) {
+                const Q6KStage1Pair* sp = s1_pl + (size_t) row * np_row + kp;
+                const size_t block = (size_t) row * nb + (size_t) (kp * 2 + sub_blk);
+                const int vl = __ldg(sp->u4 + u4_off);
                 const int vh = __ldg(r2_pl + block * 16 + qh_word) >> vh_shift;
                 const int vi0 = vhead_sub32_bytes(((vl & 0x0f0f0f0f) << 2) | (vh & 0x03030303));
                 const int vi1 = vhead_sub32_bytes(((vl >> 2) & 0x3c3c3c3c) | ((vh >> 4) & 0x03030303));
-                const int sc0 = sc_pl[block * 16 + scale_offset];
-                const int sc1 = sc_pl[block * 16 + scale_offset + 4];
-                const float d = __half2float(d_pl[block]);
-                const Q81Block& b0 = xt[kbx * 8 + bq8_in_sb];
-                const Q81Block& b1 = xt[kbx * 8 + bq8_in_sb + 2];
+                const int sc0 = sp->sc[scale_offset];
+                const int sc1 = sp->sc[scale_offset + 4];
+                const float d = __half2float(__ushort_as_half(sp->d[sub_blk]));
+                const Q81Block& b0 = xt[(kp * 2 + sub_blk) * 8 + bq8_in_sb];
+                const Q81Block& b1 = xt[(kp * 2 + sub_blk) * 8 + bq8_in_sb + 2];
                 const int u0 = reinterpret_cast<const int*>(b0.qs)[q_lane];
                 const int u1 = reinterpret_cast<const int*>(b1.qs)[q_lane];
                 float sumf = 0.0f;
@@ -1174,7 +1153,7 @@ static int vhead_bp_mode() {
     static const int env = [] {
         const char* v = std::getenv("STRATA_VHEAD_BP_MODE");
         if (v != nullptr && v[0] != '\0') return std::atoi(v);
-        return 0;   // 0 = lds_R2 (low-barrier 100%-occupancy default), 1 = nol_R2, 2 = lds_R4
+        return 0;   // 0 = auto (fullx_R1 for T<=2, ktiled_R2 for T=3..8), 1 = nol_R2, 2 = ktiled_R4
     }();
     return env;
 }
@@ -1184,15 +1163,26 @@ void launch_vhead_stage1_gfx906(const BitplaneHeadHandle* h, const Q81Block* xq,
     const unsigned grid_s1 = (unsigned) ((n_tiles + 3) / 4);
     if (mode == 1) {
         vhead_stage1_gfx906_q6k_nol_kernel<NCOLS><<<grid_s1, 256, 0, s>>>(
-            h->bp_u4, h->bp_sc, h->bp_d, h->rho, xq, h->d_x_norm,
+            h->bp_s1, h->rho, xq, h->d_x_norm,
             h->n_in, h->n_out, n_tiles, h->d_max_lo, h->d_tile_hi);
     } else if (mode == 2) {
-        vhead_stage1_gfx906_q6k_kernel<NCOLS><<<grid_s1, 256, 0, s>>>(
-            h->bp_u4, h->bp_sc, h->bp_d, h->rho, xq, h->d_x_norm,
+        vhead_stage1_gfx906_q6k_ktiled_kernel<NCOLS, 4><<<grid_s1, 256, 0, s>>>(
+            h->bp_s1, h->rho, xq, h->d_x_norm,
             h->n_in, h->n_out, n_tiles, h->d_max_lo, h->d_tile_hi);
+    } else if constexpr (NCOLS <= 2) {
+        const size_t sm = (size_t) NCOLS * (size_t) h->nb32 * (8 * sizeof(int) + sizeof(float));
+        if (sm <= 16384u) {
+            vhead_stage1_gfx906_q6k_fullx_r1_kernel<NCOLS><<<grid_s1, 256, sm, s>>>(
+                h->bp_s1, h->rho, xq, h->d_x_norm,
+                h->n_in, h->n_out, n_tiles, h->d_max_lo, h->d_tile_hi);
+        } else {
+            vhead_stage1_gfx906_q6k_ktiled_kernel<NCOLS, 2><<<grid_s1, 256, 0, s>>>(
+                h->bp_s1, h->rho, xq, h->d_x_norm,
+                h->n_in, h->n_out, n_tiles, h->d_max_lo, h->d_tile_hi);
+        }
     } else {
-        vhead_stage1_gfx906_q6k_ldsr2_kernel<NCOLS><<<grid_s1, 256, 0, s>>>(
-            h->bp_u4, h->bp_sc, h->bp_d, h->rho, xq, h->d_x_norm,
+        vhead_stage1_gfx906_q6k_ktiled_kernel<NCOLS, 2><<<grid_s1, 256, 0, s>>>(
+            h->bp_s1, h->rho, xq, h->d_x_norm,
             h->n_in, h->n_out, n_tiles, h->d_max_lo, h->d_tile_hi);
     }
 }
@@ -1227,9 +1217,11 @@ BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, 
     if (ggml_type != kTypeQ8_0 && ggml_type != kTypeQ6_K) return nullptr;
 
 #if defined(STRATA_HIP_GFX906)
-    if (ggml_type != kTypeQ6_K || (reinterpret_cast<uintptr_t>(d_weights) & 15) != 0) return nullptr;
+    if (ggml_type != kTypeQ6_K || (n_in & 511) != 0 || (reinterpret_cast<uintptr_t>(d_weights) & 15) != 0) return nullptr;
     const size_t nb_row = (size_t) (n_in >> 8);
+    const size_t np_row = nb_row >> 1;
     const size_t nb = nb_row * (size_t) n_out;
+    const size_t np = np_row * (size_t) n_out;
     const size_t bytes = nb * sizeof(Q6KRawBlock);
     std::vector<Q6KRawBlock> raw(nb);
     if (cudaMemcpy(raw.data(), d_weights, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
@@ -1238,9 +1230,8 @@ BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, 
     }
     std::vector<uint8_t> bp(bytes, 0);
     std::vector<float> h_rho((size_t) n_out, 0.0f);
-    const size_t o_r2 = nb * 128;
-    const size_t o_sc = o_r2 + nb * 64;
-    const size_t o_d = o_sc + nb * 16;
+    auto* s1_out = reinterpret_cast<Q6KStage1Pair*>(bp.data());
+    const size_t o_r2 = np * sizeof(Q6KStage1Pair);
 
     auto pack_rows = [&](int r_begin, int r_end) {
         for (int r = r_begin; r < r_end; ++r) {
@@ -1248,10 +1239,12 @@ BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, 
             for (size_t sb = 0; sb < nb_row; ++sb) {
                 const size_t b = (size_t) r * nb_row + sb;
                 const Q6KRawBlock& src = raw[b];
-                uint8_t* u4_dst = bp.data() + b * 128;
+                Q6KStage1Pair& dst_p = s1_out[(size_t) r * np_row + (sb >> 1)];
+                const size_t sub = sb & 1u;
+                uint8_t* u4_dst = reinterpret_cast<uint8_t*>(dst_p.u4 + sub * 32);
                 uint8_t* r2_dst = bp.data() + o_r2 + b * 64;
-                std::memcpy(bp.data() + o_sc + b * 16, src.scales, 16);
-                std::memcpy(bp.data() + o_d + b * 2, &src.d, 2);
+                std::memcpy(dst_p.sc + sub * 16, src.scales, 16);
+                dst_p.d[sub] = src.d;
                 const float d_all = host_fp16_to_f32(src.d);
                 for (int n = 0; n < 2; ++n) {
                     const uint8_t* ql = src.ql + 64 * n;
@@ -1309,16 +1302,14 @@ BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, 
     h->type = ggml_type;
     h->n_in = n_in;
     h->n_out = n_out;
-    h->n_tiles = (n_out + 1) >> 1;   // room for R=2 (n_out/2) or R=4 (n_out/4) tiles
+    h->n_tiles = (n_out + 1) >> 1;   // 8 * ceil(n_out/2) fits R=1 for T<=2, R=2 for T<=8, R=4 for T<=8
     h->nb32 = n_in >> 5;
     h->n_scales = n_in >> 4;
     h->inplace_q6k = true;
     h->raw_w = d_weights;
     const auto* base = static_cast<const uint8_t*>(d_weights);
-    h->bp_u4 = reinterpret_cast<const int*>(base);
+    h->bp_s1 = reinterpret_cast<const Q6KStage1Pair*>(base);
     h->bp_r2 = reinterpret_cast<const int*>(base + o_r2);
-    h->bp_sc = reinterpret_cast<const int8_t*>(base + o_sc);
-    h->bp_d = reinterpret_cast<const half*>(base + o_d);
 
     const size_t rho_bytes = (size_t) n_out * sizeof(float);
     const size_t scratch_xnorm = BitplaneHeadHandle::kMaxT * sizeof(float);
@@ -1444,10 +1435,12 @@ bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int
 #if defined(STRATA_HIP_GFX906)
     if (!h->inplace_q6k) return false;
     const int mode = vhead_bp_mode();
-    const int tile_rows = (mode == 2) ? 4 : 2;
-    const int cur_tiles = (h->n_out + tile_rows - 1) / tile_rows;
     for (int t0 = 0; t0 < T; t0 += 8) {
         const int tc = std::min(T - t0, 8);
+        const bool use_fullx_r1 = (mode == 0 && tc <= 2 &&
+                                   (size_t) tc * (size_t) h->nb32 * (8 * sizeof(int) + sizeof(float)) <= 16384u);
+        const int tile_rows = (mode == 2) ? 4 : (use_fullx_r1 ? 1 : 2);
+        const int cur_tiles = (h->n_out + tile_rows - 1) / tile_rows;
         const Q81Block* x_chunk = xq + (size_t) t0 * (size_t) h->nb32;
         vhead_prep_gfx906_kernel<<<(unsigned) tc, 64, 0, s>>>(
             x_chunk, h->n_in, tc, h->d_x_norm, h->d_max_lo, h->d_best, h->d_nf_flag);
@@ -1463,7 +1456,7 @@ bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int
         }
         const dim3 grid_s2(64u, (unsigned) tc);
         vhead_stage2_gfx906_q6k_kernel<<<grid_s2, 256, 0, s>>>(
-            h->bp_u4, h->bp_r2, h->bp_sc, h->bp_d, x_chunk,
+            h->bp_s1, h->bp_r2, x_chunk,
             h->n_in, h->n_out, cur_tiles, tile_rows, h->d_max_lo, h->d_tile_hi, h->d_best, h->d_nf_flag);
         uint32_t* nf_chunk = (out_nonfinite != nullptr && nonfinite_stride > 0)
                                  ? (out_nonfinite + (size_t) t0 * (size_t) nonfinite_stride)

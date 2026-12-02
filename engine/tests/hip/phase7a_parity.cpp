@@ -289,10 +289,15 @@ bool test_pillar1_q6k_dense(cudaStream_t s) {
     }
     native_mmvq_set_b6_rows(0);
     for (int T : {4, 6, 8}) {
+        native_mmvq_set_b6_rows(2);
         const double t_rp = bench_us(s, 5, 40, [&] { native_mmvq_pair(14, dw_raw_k, dw_raw_k, dx, dy_got, dy2_got, n_in, n_out_kv, T, s); });
+        native_mmvq_set_b6_rows(5);
+        const double t_r5 = bench_us(s, 5, 40, [&] { native_mmvq_pair(14, dw_raw_k, dw_raw_k, dx, dy_got, dy2_got, n_in, n_out_kv, T, s); });
         const double t_pp = bench_us(s, 5, 40, [&] { native_mmvq_pair(14, dw_pk_k, dw_pk_v, dx, dy_got, dy2_got, n_in, n_out_kv, T, s); });
-        std::printf("  BENCH Q6_K pair 2560x512 T=%d: raw=%.1f us | pk=%.1f us (%.2fx)\n", T, t_rp, t_pp, t_rp / t_pp);
+        std::printf("  BENCH Q6_K pair 2560x512 T=%d: raw2=%.1f | raw5(nol)=%.1f (%.2fx) | pk=%.1f (%.2fx) us\n",
+                    T, t_rp, t_r5, t_rp / t_r5, t_pp, t_rp / t_pp);
     }
+    native_mmvq_set_b6_rows(0);
 
     native_q6_k_set_pack_rows(2);
     native_q6_k_packed_unregister(dw_pk);
@@ -598,8 +603,8 @@ bool test_pillar2_bitplane_head(cudaStream_t s) {
         const double t_bp_lr4 = bench_us(s, 3, 25, [&] {
             vhead_bitplane_argmax(bp, dx, T, d_tok_bp, s, d_nf, kNonfiniteBlocks);
         });
-        std::printf("  BENCH LM Head 2560x248320 T=%d: raw2=%.1f | Q6P_ldsR2=%.1f | BP_ldsR2=%.1f (%.2fx) | BP_nolR2=%.1f (%.2fx) | BP_ldsR4=%.1f (%.2fx) us\n",
-                    T, t_raw, t_pk2, t_bp_lr2, t_pk2 / t_bp_lr2, t_bp_nr2, t_pk2 / t_bp_nr2, t_bp_lr4, t_pk2 / t_bp_lr4);
+        std::printf("  BENCH LM Head 2560x248320 T=%d: raw2=%.1f | Q6P_ldsR2=%.1f | BP_auto=%.1f (%.2fx vs raw2, %.2fx vs Q6P) | BP_nolR2=%.1f (%.2fx) | BP_ktR4=%.1f us\n",
+                    T, t_raw, t_pk2, t_bp_lr2, t_raw / t_bp_lr2, t_pk2 / t_bp_lr2, t_bp_nr2, t_raw / t_bp_nr2, t_bp_lr4);
     }
     native_mmvq_set_b6_rows(0);
     vhead_bitplane_set_gfx906_mode(-1);

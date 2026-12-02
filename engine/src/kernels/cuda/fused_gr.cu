@@ -4691,18 +4691,23 @@ __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_f16_wave_kernel(GrMulti
     for (int ri = 0; ri < R_PER_W; ++ri) {
         const int row = (blockIdx.x * GS_WAVES + wave) * R_PER_W + ri;
         const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_down + (size_t) row * D) + sl * (GS2_SL / 8);
-        const uint4 wv[2] = {__ldg(w4 + lane), __ldg(w4 + lane + 64)};
         float acc[T];
 #pragma unroll
         for (int k = 0; k < T; ++k) acc[k] = 0.0f;
+        uint4 wv_pre[2];
+        if constexpr (T <= 4) {
+            wv_pre[0] = __ldg(w4 + lane);
+            wv_pre[1] = __ldg(w4 + lane + 64);
+        }
 #pragma unroll
         for (int q = 0; q < 2; ++q) {
+            const uint4 wvq = (T <= 4) ? wv_pre[q] : __ldg(w4 + lane + 64 * q);
             strata_gr_f16x2 w0, w1, w2, w3;
             if constexpr (W_F16) {
-                const strata_gr_f16x2* wp = reinterpret_cast<const strata_gr_f16x2*>(&wv[q]);
+                const strata_gr_f16x2* wp = reinterpret_cast<const strata_gr_f16x2*>(&wvq);
                 w0 = wp[0]; w1 = wp[1]; w2 = wp[2]; w3 = wp[3];
             } else {
-                const Bf16x8 wu = unpack8(wv[q]);
+                const Bf16x8 wu = unpack8(wvq);
                 w0 = gr_f2h2(wu.a.x, wu.a.y); w1 = gr_f2h2(wu.a.z, wu.a.w);
                 w2 = gr_f2h2(wu.b.x, wu.b.y); w3 = gr_f2h2(wu.b.z, wu.b.w);
             }

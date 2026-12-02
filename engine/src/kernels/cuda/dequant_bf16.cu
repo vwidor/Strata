@@ -379,12 +379,26 @@ __global__ void dequant_q6_k_packed_kernel(const uint8_t* __restrict__ ql_pl, co
     const int gi_sub = (int) (gi & 7), n = gi_sub >> 2, qu = gi_sub & 3;
     const int64_t nb_row = cols >> 8;
     const int64_t blk = (row0 + r) * nb_row + sb;
-    const uint8_t* qlp = ql_pl + blk * 128 + 64 * n + ((qu & 1) ? 32 : 0) + l0;
-    const uint8_t* qhp = qh_pl + blk * 64 + 32 * n + l0;
-    const uint64_t ql = *reinterpret_cast<const uint64_t*>(qlp);
-    const uint64_t qh = *reinterpret_cast<const uint64_t*>(qhp);
-    const int8_t sc = sc_pl[blk * 16 + 8 * n + (l0 >> 4) + 2 * qu];
-    const float ds = __half2float(d_pl[blk]) * (float) sc;
+    uint64_t ql, qh;
+    float ds;
+    if constexpr (IS_BP) {
+        const uint8_t* sp = ql_pl + (blk >> 1) * 292;
+        const int sub = (int) (blk & 1);
+        const uint8_t* qlp = sp + sub * 128 + 64 * n + ((qu & 1) ? 32 : 0) + l0;
+        const uint8_t* qhp = qh_pl + blk * 64 + 32 * n + l0;
+        ql = *reinterpret_cast<const uint64_t*>(qlp);
+        qh = *reinterpret_cast<const uint64_t*>(qhp);
+        const int8_t sc = reinterpret_cast<const int8_t*>(sp + 256)[sub * 16 + 8 * n + (l0 >> 4) + 2 * qu];
+        const uint16_t dh = reinterpret_cast<const uint16_t*>(sp + 288)[sub];
+        ds = __half2float(__ushort_as_half(dh)) * (float) sc;
+    } else {
+        const uint8_t* qlp = ql_pl + blk * 128 + 64 * n + ((qu & 1) ? 32 : 0) + l0;
+        const uint8_t* qhp = qh_pl + blk * 64 + 32 * n + l0;
+        ql = *reinterpret_cast<const uint64_t*>(qlp);
+        qh = *reinterpret_cast<const uint64_t*>(qhp);
+        const int8_t sc = sc_pl[blk * 16 + 8 * n + (l0 >> 4) + 2 * qu];
+        ds = __half2float(d_pl[blk]) * (float) sc;
+    }
     __align__(16) T v[8];
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
