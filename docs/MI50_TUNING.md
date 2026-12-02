@@ -471,6 +471,25 @@ Five opt-in `gfx906` Phase 6C-3 additions (`STRATA_HIP_FAST_MATH=OFF`, `0 B` VGP
 - **4× Coalesced Bursts (`STRATA_PF_COALESCE=1`):** `4 × ~1.2k` (`4,834` pt, `32` ct) `9.34 →` **`5.30 s`** (**`1.76×`**, `518 → 912 agg pt/s`); `4 × ~940` cls `5.21 →` **`3.50 s`** (**`1.49×`**); `4 × ~466` single-chunk cls `3.35 →` **`2.34 s`** (**`1.43×`**).
 - **Post-deploy live 5-path parity gate + elastic vision (`build-906-p9`):** **PASSED (`0` failures)** — `a_short` `97.86%`, `b1` `99.59%` (`|dp|=0.0003`), `b2` `99.72%` (`|dp|=0.0005`), `e1` `97.92%` (live coalesced `741 ms`), `e2` `99.13%` (`|dp|=0.0010`), `6/6` `exact_text_match = True`, and live vision passed (`'Green'` in `4.44 s`).
 
+### 9.19 Upstream `0.2.24` (`0.1.72`) Sync, Fresh Post-6C-3 GPU Profile & DFlash2/Pipeline A/B (measured, 2026-12-02)
+Merged upstream `v0.2.24` (`engine 0.1.72`) with `gfx906` HIP compatibility fixes (`strata_hip.h`, `mgpu`, Clang 17 `json_lite.hpp`). Verified via clean `gfx906` Release build (`STRATA_HIP_FAST_MATH=OFF`), `549` Linux `serve.py` unit tests, 11 C++ CPU unit tests, `gfx906_prefill_gr_write_norm_parity` (identical), `resident_plan_parity` (`753/753`), `strata-topo --no-measure --json` (`backend: hip`, `arch_name: gfx906`), 5-path e2e parity gate against `0.2.23` (`|dp|=0.0000` across all 4 solo probes, `|dp| <= 0.0064` on 4-slot batch, `6/6` exact text), and live elastic vision check.
+
+**Fresh Post-6C-3 GPU Kernel Profile (`layer_split=25`, 100% resident, `0.1.72`, `180 W`, `avg T ≈ 6.5` over 4 windows):**
+- Stages are balanced to **`0.10 ms`** (`25.38 ms` GPU 0 vs `25.48 ms` GPU 1).
+- **Dense GEMVs (`native_mmvq.cu`) + LM Head (`Q6_PACKED=2`):** **`11.00 ms` (`43.3%`)** GPU 0; **`10.10 ms` dense + `3.04 ms` head = `13.14 ms` (`51.6%`)** GPU 1. Biggest unpacked/narrow dense buckets across both GPUs: `GDN q8+qkv` (`Q6_K`, `5.34 ms`), `GDN z` (`Q4_K`, `3.16 ms`), `GDN out-proj` (`Q8_0`, `3.21 ms`), `shared+quant` (`2.91 ms`), `QSA q+q-idx` (`IQ4_XS`, `2.53 ms`).
+- **Routed MoE (`iq_kernels.cu`, `EXP_MODE=12`):** `6.00 ms` (`23.6%`) GPU 0 / `5.64 ms` (`22.1%`) GPU 1.
+- **Hyper-Connections (`fused_gr.cu`, `GR_SPLIT=3`):** `5.30 ms` (`20.9%`) GPU 0 / `3.80 ms` (`14.9%`) GPU 1 (`down 4.30`, `up 2.41`, `norm 2.39 ms`).
+- **Everything else combined:** Router `1.31 / 1.20 ms`, QSA attn+select `0.74 / 0.74 ms`, GDN rec+conv `0.65 / 0.60 ms`, misc `0.38 / 0.36 ms`.
+- *Note:* `STRATA_VERIFY_PROFILE=1` hits a ROCm 5.7 `BusyWaitSignal` hang on the 2nd windowed prompt with `STRATA_WIN_PL_DF2=1` — keep it strictly off in production.
+
+**Clean Paused-Traffic Zero-Code A/B (`0.1.72`, `256` ct, `temp=0`, thinking off, `--draft-conf 0.35`, stock pack already uses `selq4` 340 MB codebooks):**
+
+| Arm | `t1_short` (`26` pt) | Solo Prose *(pure / e2e / acc)* | Solo Code *(pure / e2e / acc)* | 4× Batch Code *(agg e2e / acc)* | Verdict |
+|---|---:|---:|---:|---:|---|
+| **Baseline (`dflash2-original-q4.pack`, `selq4`)** | `176.0 ms` | `68.4` / `64.7 tok/s` (`62.9%`) | `91.7` / `85.0 tok/s` (`70.5%`) | `121.9 tok/s` (`71.1%`) | **Kept** |
+| **`strata1` tuned pack (`q4_0-selq4`, `--draft-conf 0.35`)** | `179.3 ms` | `68.6` / `64.8` (`+0.2%`, **`65.6%`**) | **`95.0` / `88.1`** (**`+3.7%`**, **`74.0%`**) | `120.4` (`-1.2%`, **`72.0%`**) | **Not enabled yet** *(higher acc across all 3; worth re-testing at higher `--draft-conf`)* |
+| **`STRATA_DF2_EARLY_TAPS=1` + `STRATA_DF2_PW_TA1=1`** | `176.2 ms` | `67.6` / `64.0` (`-1.1%`, `60.8%`) | `91.3` / `84.8` (`-0.4%`, `70.5%`) | `120.9` (`-0.8%`, `71.1%`) | **Rejected** |
+
 ## 10. Production Incident: Nightly Backup Stalls the VM's Disk (measured, 2026-11-25)
 The rig is a KVM guest. Its hypervisor backs it up every night in snapshot mode. The backup freezes the guest file system for a moment (the QEMU guest agent logs `guest-fsfreeze`, around 23:00-23:15), then copies the disk while the VM runs. In that mode a guest write to a block that is not yet backed up waits until the old block has reached the backup target ("copy-before-write"). When the backup target is slow, every write in the guest waits.
 
