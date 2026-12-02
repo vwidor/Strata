@@ -57,6 +57,38 @@ __device__ __forceinline__ int get_int_b2(const void* x, const int& i32) {
     return x32;
 }
 __device__ __forceinline__ int get_int_b4(const void* x, const int& i32) { return ((const int*) x)[i32]; }
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+using g_u8_ptr = const uint8_t __attribute__((address_space(1)))*;
+__device__ __forceinline__ int get_int_g(const void* x, int i32) {
+    int v;
+    __builtin_memcpy(&v, reinterpret_cast<g_u8_ptr>(x) + (size_t) i32 * 4, 4);
+    return v;
+}
+__device__ __forceinline__ int2 get_int2_g(const void* x, int i32) {
+    uint64_t v;
+    __builtin_memcpy(&v, reinterpret_cast<g_u8_ptr>(x) + (size_t) i32 * 4, 8);
+    return make_int2((int) (v & 0xffffffffu), (int) (v >> 32));
+}
+__device__ __forceinline__ uint8_t get_u8_g(const void* x, int idx) {
+    return reinterpret_cast<g_u8_ptr>(x)[idx];
+}
+__device__ __forceinline__ uint16_t get_u16_g(const void* x, int idx) {
+    uint16_t v;
+    __builtin_memcpy(&v, reinterpret_cast<g_u8_ptr>(x) + (size_t) idx * 2, 2);
+    return v;
+}
+__device__ __forceinline__ float get_half_f32_g(const void* x) {
+    uint16_t h;
+    __builtin_memcpy(&h, reinterpret_cast<g_u8_ptr>(x), 2);
+    return __half2float(__ushort_as_half(h));
+}
+#else
+__device__ __forceinline__ int get_int_g(const void* x, int i32) { return get_int_b2(x, i32); }
+__device__ __forceinline__ int2 get_int2_g(const void* x, int i32) { return make_int2(get_int_b2(x, i32), get_int_b2(x, i32 + 1)); }
+__device__ __forceinline__ uint8_t get_u8_g(const void* x, int idx) { return static_cast<const uint8_t*>(x)[idx]; }
+__device__ __forceinline__ uint16_t get_u16_g(const void* x, int idx) { return static_cast<const uint16_t*>(x)[idx]; }
+__device__ __forceinline__ float get_half_f32_g(const void* x) { return __half2float(*static_cast<const __half*>(x)); }
+#endif
 __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     const uint32_t p = __popc(v) & 1;
     const uint32_t s = v ^ p << 7;
@@ -1277,15 +1309,22 @@ template<> struct Split<29> {   // IQ1_M
 };
 template<> inline constexpr bool kSplit<20> = true;
 template<> struct Split<20> {   // IQ4_NL
+    struct Raw { int2 q; float dw; };
     struct W { int2 v[2]; float dw; };
+    __device__ static __forceinline__ Raw load_raw(const void* __restrict__ vbq, int kbx, int iqs) {
+        const block_iq4_nl* bq4 = (const block_iq4_nl*) vbq + kbx;
+        return Raw{get_int2_g(bq4->qs, iqs), get_half_f32_g(&bq4->d)};
+    }
+    __device__ static __forceinline__ W decode(const Raw& raw) {
+        W r;
+        r.v[0] = get_int_from_table_16(raw.q.x, kvalues_iq4nl);
+        r.v[1] = get_int_from_table_16(raw.q.y, kvalues_iq4nl);
+        r.dw = raw.dw;
+        return r;
+    }
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
-        const block_iq4_nl* bq4 = (const block_iq4_nl*) vbq + kbx;
-        W r;
-#pragma unroll
-        for (int l = 0; l < 2; ++l) r.v[l] = get_int_from_table_16(get_int_b2(bq4->qs, iqs + l), kvalues_iq4nl);
-        r.dw = __half2float(bq4->d);
-        return r;
+        return decode(load_raw(vbq, kbx, iqs));
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
         const int* q8 = (const int*) bq8_1->qs + iqs;
@@ -5909,7 +5948,7 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
 #define STRATA_EXP_LAYOUTS 0
 #endif
 #if defined(STRATA_HIP_GFX906)
-constexpr int kExpModeDefault = 7;
+constexpr int kExpModeDefault = 12;
 constexpr int kExpFallback = 2;   // modes 5-8 on a format without an LDS kernel: R2
 constexpr bool kExpLds16 = false; // IQ2_XXS gate/up: R2 as measured on gfx906
 #else
@@ -6776,32 +6815,43 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
 // lookups and weight loads while sharing each token's Q8_1 words across both rows.
 __device__ __forceinline__ int apply_nib_sign(int g, uint32_t n) {
     const uint32_t b = __umul24(n & 0xFu, 0x204081u) & 0x01010101u;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+    // Single full-rate 4-cycle v_perm_b32 (replaces quarter-rate 16-cycle v_mul_lo_u32(b, 255) on gfx906).
+    const uint32_t m = __builtin_amdgcn_perm(0u, 0x0000FF00u, b);
+#else
     const uint32_t m = (b << 8) - b;
+#endif
     return (int) (((uint32_t) g ^ m) + b);
 }
 
 template<int TY> struct DotG2;
 template<> struct DotG2<22> {
+    struct Raw { int qs; int signs; int qh; int sc; float dw; };
     struct W { int g[8]; int ls0, ls1; float dw; };
-    __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint64_t* __restrict__ grid) {
+    __device__ static __forceinline__ Raw load_raw(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_iq2_s* bq2 = (const block_iq2_s*) vbq + kbx;
-        const int qs_packed = get_int_b2(bq2->qs, iqs / 2);
-        const uint8_t* qs = (const uint8_t*) &qs_packed;
-        const int qh = bq2->qh[iqs / 2];
-        const int signs_packed_32 = get_int_b2(bq2->qs, QK_K / 32 + iqs / 2);
-        const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
+        return Raw{get_int_g(bq2->qs, iqs / 2), get_int_g(bq2->qs, QK_K / 32 + iqs / 2),
+                   (int) get_u8_g(bq2->qh, iqs / 2), (int) get_u8_g(bq2->scales, iqs / 2), get_half_f32_g(&bq2->d)};
+    }
+    __device__ static __forceinline__ W decode(const Raw& raw, const uint64_t* __restrict__ grid) {
+        const uint32_t qs32 = (uint32_t) raw.qs, sg32 = (uint32_t) raw.signs;
+        const int qh = raw.qh;
         W r;
-        r.ls0 = bq2->scales[iqs / 2] & 0x0F;
-        r.ls1 = bq2->scales[iqs / 2] >> 4;
+        r.ls0 = raw.sc & 0x0F;
+        r.ls1 = raw.sc >> 4;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const int* grid_pos = (const int*) (grid + (qs[l0 / 2] | ((qh << (8 - l0)) & 0x300)));
-            const uint32_t sg = signs_packed_8[l0 / 2];
+            const uint32_t q_byte = (qs32 >> (4 * l0)) & 0xFFu;
+            const int* grid_pos = (const int*) (grid + (q_byte | ((qh << (8 - l0)) & 0x300)));
+            const uint32_t sg = (sg32 >> (4 * l0)) & 0xFFu;
             r.g[l0 + 0] = apply_nib_sign(grid_pos[0], sg);
             r.g[l0 + 1] = apply_nib_sign(grid_pos[1], sg >> 4);
         }
-        r.dw = __half2float(bq2->d);
+        r.dw = raw.dw;
         return r;
+    }
+    __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint64_t* __restrict__ grid) {
+        return decode(load_raw(vbq, kbx, iqs), grid);
     }
     __device__ static __forceinline__ float apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi0 = 0, sumi1 = 0;
@@ -6815,24 +6865,32 @@ template<> struct DotG2<22> {
     }
 };
 template<> struct DotG2<18> {
+    struct Raw { int2 q3; uint32_t aux32; float dw; };
     struct W { int g[8]; int ls; float dw; };
-    __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ grid) {
+    __device__ static __forceinline__ Raw load_raw(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_iq3_xxs* bq3 = (const block_iq3_xxs*) vbq + kbx;
-        const int2 q3_packed = make_int2(get_int_b2(bq3->qs, iqs), get_int_b2(bq3->qs, iqs + 1));
-        const uint8_t* q3 = (const uint8_t*) &q3_packed;
-        const uint32_t aux32 = get_int_b2(bq3->qs, QK_K / 16 + iqs / 2);
+        return Raw{get_int2_g(bq3->qs, iqs), (uint32_t) get_int_g(bq3->qs, QK_K / 16 + iqs / 2), get_half_f32_g(&bq3->d)};
+    }
+    __device__ static __forceinline__ W decode(const Raw& raw, const uint32_t* __restrict__ grid) {
+        const uint32_t q0 = (uint32_t) raw.q3.x, q1 = (uint32_t) raw.q3.y;
+        const uint32_t aux32 = raw.aux32;
         W r;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const int2 grid_pos = make_int2(grid[q3[l0 + 0]], grid[q3[l0 + 1]]);
+            const uint32_t qw = (l0 < 4) ? q0 : q1;
+            const int sh = 8 * (l0 & 3);
+            const int2 grid_pos = make_int2(grid[(qw >> sh) & 0xFFu], grid[(qw >> (sh + 8)) & 0xFFu]);
             const uint32_t v = (aux32 >> (7 * l0 / 2)) & 0x7Fu;
             const uint32_t sg = v | ((__popc(v) & 1u) << 7);
             r.g[l0 + 0] = apply_nib_sign(grid_pos.x, sg);
             r.g[l0 + 1] = apply_nib_sign(grid_pos.y, sg >> 4);
         }
         r.ls = aux32 >> 28;
-        r.dw = __half2float(bq3->d);
+        r.dw = raw.dw;
         return r;
+    }
+    __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ grid) {
+        return decode(load_raw(vbq, kbx, iqs), grid);
     }
     __device__ static __forceinline__ float apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi = 0;
@@ -6844,26 +6902,35 @@ template<> struct DotG2<18> {
     }
 };
 template<> struct DotG2<21> {
+    struct Raw { int2 qs; int signs; int qh; int ls; float dw; };
     struct W { int g[8]; int ls; float dw; };
-    __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ grid) {
+    __device__ static __forceinline__ Raw load_raw(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_iq3_s* bq3 = (const block_iq3_s*) vbq + kbx;
-        const int2 qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
-        const uint8_t* qs = (const uint8_t*) &qs_packed;
-        const int qh = bq3->qh[iqs / 2];
-        const int signs_packed_32 = get_int_b2(bq3->signs, iqs / 2);
-        const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
+        const int ls = 1 + 2 * ((get_u8_g(bq3->scales, iqs / 4) >> ((iqs << 1) & 0x04)) & 0x0F);
+        return Raw{get_int2_g(bq3->qs, iqs), get_int_g(bq3->signs, iqs / 2),
+                   (int) get_u8_g(bq3->qh, iqs / 2), ls, get_half_f32_g(&bq3->d)};
+    }
+    __device__ static __forceinline__ W decode(const Raw& raw, const uint32_t* __restrict__ grid) {
+        const uint32_t q0 = (uint32_t) raw.qs.x, q1 = (uint32_t) raw.qs.y;
+        const uint32_t sg32 = (uint32_t) raw.signs;
+        const int qh = raw.qh;
         W r;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const int2 grid_pos = make_int2(grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
-                                            grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
-            const uint32_t sg = signs_packed_8[l0 / 2];
+            const uint32_t qw = (l0 < 4) ? q0 : q1;
+            const int sh = 8 * (l0 & 3);
+            const int2 grid_pos = make_int2(grid[((qw >> sh) & 0xFFu) | ((qh << (8 - l0)) & 0x100)],
+                                            grid[((qw >> (sh + 8)) & 0xFFu) | ((qh << (7 - l0)) & 0x100)]);
+            const uint32_t sg = (sg32 >> (4 * l0)) & 0xFFu;
             r.g[l0 + 0] = apply_nib_sign(grid_pos.x, sg);
             r.g[l0 + 1] = apply_nib_sign(grid_pos.y, sg >> 4);
         }
-        r.ls = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
-        r.dw = __half2float(bq3->d);
+        r.ls = raw.ls;
+        r.dw = raw.dw;
         return r;
+    }
+    __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ grid) {
+        return decode(load_raw(vbq, kbx, iqs), grid);
     }
     __device__ static __forceinline__ float apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi = 0;
@@ -6875,24 +6942,30 @@ template<> struct DotG2<21> {
     }
 };
 template<> struct DotG2<16> {
+    struct Raw { int2 qa; float dw; };
     struct W { int g[8]; int ls; float dw; };
-    __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint64_t* __restrict__ grid) {
+    __device__ static __forceinline__ Raw load_raw(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_iq2_xxs* bq2 = (const block_iq2_xxs*) vbq + kbx;
-        const int q2 = get_int_b2(bq2->qs, iqs);
-        const uint8_t* aux8 = (const uint8_t*) &q2;
-        const uint32_t aux32 = get_int_b2(bq2->qs, iqs + 1);
+        return Raw{get_int2_g(bq2->qs, iqs), get_half_f32_g(&bq2->d)};
+    }
+    __device__ static __forceinline__ W decode(const Raw& raw, const uint64_t* __restrict__ grid) {
+        const uint32_t q2 = (uint32_t) raw.qa.x;
+        const uint32_t aux32 = (uint32_t) raw.qa.y;
         W r;
 #pragma unroll
         for (int k0 = 0; k0 < 8; k0 += 2) {
-            const uint2 grid_pos = *(const uint2*) (grid + aux8[k0 / 2]);
+            const uint2 grid_pos = *(const uint2*) (grid + ((q2 >> (4 * k0)) & 0xFFu));
             const uint32_t v = (aux32 >> (7 * k0 / 2)) & 0x7Fu;
             const uint32_t sg = v | ((__popc(v) & 1u) << 7);
             r.g[k0 + 0] = apply_nib_sign((int) grid_pos.x, sg);
             r.g[k0 + 1] = apply_nib_sign((int) grid_pos.y, sg >> 4);
         }
         r.ls = (int) (aux32 >> 27 | 1u);
-        r.dw = __half2float(bq2->d);
+        r.dw = raw.dw;
         return r;
+    }
+    __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint64_t* __restrict__ grid) {
+        return decode(load_raw(vbq, kbx, iqs), grid);
     }
     __device__ static __forceinline__ float apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi = 0;
@@ -6904,16 +6977,27 @@ template<> struct DotG2<16> {
     }
 };
 template<> struct DotG2<23> {
+    struct Raw { int2 q0, q1; int ls_m32; float dw; };
     struct W { int2 v[4]; int ls_m32; float dw; };
-    __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t*) {
+    __device__ static __forceinline__ Raw load_raw(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_iq4_xs* bq4 = (const block_iq4_xs*) vbq + kbx;
+        const uint8_t sl = get_u8_g(bq4->scales_l, iqs / 8);
+        const uint16_t sh = get_u16_g(&bq4->scales_h, 0);
+        const int ls = ((sl >> (iqs & 0x04)) & 0x0F) | (((sh >> (iqs / 2)) & 0x03) << 4);
+        return Raw{get_int2_g(bq4->qs, iqs), get_int2_g(bq4->qs, iqs + 2), ls - 32, get_half_f32_g(&bq4->d)};
+    }
+    __device__ static __forceinline__ W decode(const Raw& raw, const uint32_t*) {
         W r;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) r.v[j] = get_int_from_table_16(get_int_b4(bq4->qs, iqs + j), kvalues_iq4nl);
-        const int ls = ((bq4->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs / 2)) & 0x03) << 4);
-        r.ls_m32 = ls - 32;
-        r.dw = __half2float(bq4->d);
+        r.v[0] = get_int_from_table_16(raw.q0.x, kvalues_iq4nl);
+        r.v[1] = get_int_from_table_16(raw.q0.y, kvalues_iq4nl);
+        r.v[2] = get_int_from_table_16(raw.q1.x, kvalues_iq4nl);
+        r.v[3] = get_int_from_table_16(raw.q1.y, kvalues_iq4nl);
+        r.ls_m32 = raw.ls_m32;
+        r.dw = raw.dw;
         return r;
+    }
+    __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* g) {
+        return decode(load_raw(vbq, kbx, iqs), g);
     }
     __device__ static __forceinline__ float apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi = 0;
@@ -7109,10 +7193,11 @@ __global__ void __launch_bounds__(256) native_gu_fused2_kernel(const unsigned lo
     }
 }
 
-// Mode 11 & Mode 12 gate/up: 16-lane sub-warp fused gate/up + SwiGLU + Q8_1 (zero idle lanes at n_embd=2560:
-// 80/16 = 5 exact iters, 1 row per sub-warp -> ~55..65 VGPRs -> 4 waves/SIMD!). Accumulates even (k=0,32,64...)
-// and odd (k=16,48...) chunks separately then adds se+so before the 16-lane XOR butterfly -> exact same FP32 tree
-// as 32-lane Mode 7 (bitwise equal!). Supports Q5_K (TG == 13) as well as IQ formats.
+// Mode 11 & Mode 12 gate/up (gfx906 default): 16-lane sub-warp fused gate/up + SwiGLU + Q8_1 (zero idle lanes at
+// n_embd=2560: 80/16 = 5 exact iters, <=64 VGPRs -> 4 waves/SIMD). Uses bank-conflict-free 128-bit SoA LDS
+// (sxq_lo/sxq_hi/sxd, eliminating 3rd __syncthreads() and cutting 8x ds_read_b32 -> 2x ds_read_b128), addrspace(1)
+// global_load_dwordx2/dword weight loads with 2-wide software-pipelined Raw prefetch, v_perm_b32 sign decode, and
+// specialized cn=1..4 passes (0 v_cndmask). Bitwise equal (0 diffs) to Mode 0 / 7 / 11!
 template<int TG>
 __global__ void __launch_bounds__(256) native_gu_fused16_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                 const int32_t* __restrict__ grp_start,
@@ -7125,7 +7210,7 @@ __global__ void __launch_bounds__(256) native_gu_fused16_kernel(const unsigned l
     using D = DotG2<TG>;
     __shared__ GT sgrid[GridOf<TG>::N];
     __shared__ float res[LDS_NT][64];
-    extern __shared__ int sx_raw[];
+    extern __shared__ __align__(16) int sx_raw[];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int tid = threadIdx.x, sub_lane = tid & 15, sub_id = tid >> 4;
@@ -7140,73 +7225,98 @@ __global__ void __launch_bounds__(256) native_gu_fused16_kernel(const unsigned l
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const int r0 = blockIdx.x * 32;
     block_q8_1* sx = (block_q8_1*) sx_raw;
+    int4* sxq_lo = reinterpret_cast<int4*>(sx_raw);
+    int4* sxq_hi = sxq_lo + (size_t) LDS_NT * xb;
+    float* sxd = reinterpret_cast<float*>(sxq_hi + (size_t) LDS_NT * xb);
     auto wrow = [&](int i) -> const uint8_t* {
         return blob + (i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (i & 31)) * L.gu_row;
     };
     for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
         const int cn = min(LDS_NT, e1 - c0);
         __syncthreads();
-        for (int j = 0; j < cn; ++j) {
-            const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
-            for (int i = tid; i < xb * 9; i += 256) sx_raw[j * xb * 9 + i] = src[i];
+        if constexpr (TG == 13) {
+            for (int j = 0; j < cn; ++j) {
+                const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
+                for (int i = tid; i < xb * 9; i += 256) sx_raw[j * xb * 9 + i] = src[i];
+            }
+        } else {
+            // Single pass: stage Q8_1 into bank-conflict-free 128-bit SoA LDS + inline float d8 conversion (no 3rd barrier!).
+            for (int i = tid; i < cn * xb; i += 256) {
+                const int j = (xb == 80) ? (i >= 240 ? 3 : i >= 160 ? 2 : i >= 80 ? 1 : 0) : (i / xb);
+                const int k = i - j * xb;
+                const block_q8_1* bx = xq + (size_t) ent_tok[c0 + j] * xb + k;
+                const int* src = (const int*) bx->qs;
+                sxq_lo[j * xb + k] = make_int4(src[0], src[1], src[2], src[3]);
+                sxq_hi[j * xb + k] = make_int4(src[4], src[5], src[6], src[7]);
+                sxd[j * xb + k] = __low2float(bx->ds);
+            }
         }
         __syncthreads();
-        if constexpr (TG != 13) {
-            // Pre-convert half2 ds -> float d8 in-place in LDS (0 extra LDS, 0 extra VGPRs, bitwise identical)
-            for (int i = tid; i < cn * xb; i += 256) {
-                const float d8 = __low2float(sx[i].ds);
-                *reinterpret_cast<float*>(&sx[i].ds) = d8;
-            }
-            __syncthreads();
-        }
-        for (int p = 0; p < 4; ++p) {   // 4 passes x 16 sub-warps = 64 rows (32 gate + 32 up), 1 row/sub-warp!
-            const int i0 = p * 16 + sub_id;
-            const uint8_t* w0 = wrow(i0);
-            float se[LDS_NT], so[LDS_NT];
+        auto run_cn = [&](auto ntc_c) {
+            constexpr int NTC = decltype(ntc_c)::value;
+#pragma unroll 1
+            for (int p = 0; p < 4; ++p) {   // 4 passes x 16 sub-warps = 64 rows (32 gate + 32 up), 1 row/sub-warp
+                const int i0 = p * 16 + sub_id;
+                const uint8_t* w0 = wrow(i0);
+                float se[NTC], so[NTC];
 #pragma unroll
-            for (int j = 0; j < LDS_NT; ++j) { se[j] = 0.0f; so[j] = 0.0f; }
-            for (int k = sub_lane; k < total_k; k += 16) {
-                const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-                const typename D::W wv = D::load(w0, kbx, iqs, sgrid);
-                const bool odd = (k & 16) != 0;
+                for (int j = 0; j < NTC; ++j) { se[j] = 0.0f; so[j] = 0.0f; }
                 if constexpr (TG == 13) {
-                    if (odd) {
 #pragma unroll 1
-                        for (int j = 0; j < cn; ++j) so[j] += D::apply_blk(wv, sx + (size_t) j * xb + kbx * 8, iqs);
-                    } else {
-#pragma unroll 1
-                        for (int j = 0; j < cn; ++j) se[j] += D::apply_blk(wv, sx + (size_t) j * xb + kbx * 8, iqs);
+                    for (int k = sub_lane; k < total_k; k += 16) {
+                        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                        const typename D::W wv = D::load(w0, kbx, iqs, sgrid);
+                        const bool odd = (k & 16) != 0;
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) {
+                            const float dotv = D::apply_blk(wv, sx + (size_t) j * xb + kbx * 8, iqs);
+                            if (odd) so[j] += dotv; else se[j] += dotv;
+#if defined(__HIP_DEVICE_COMPILE__)
+                            if constexpr (NTC >= 2) __builtin_amdgcn_sched_barrier(0);
+#endif
+                        }
                     }
                 } else {
-                    if (odd) {
+                    if (sub_lane < total_k) {
+                        typename D::Raw raw_cur = D::load_raw(w0, sub_lane / F::ipb, F::step * (sub_lane % F::ipb));
 #pragma unroll 1
-                        for (int j = 0; j < cn; ++j) {
-                            const block_q8_1& bx = sx[(size_t) j * xb + k];
-                            const int* q8 = (const int*) bx.qs;
-                            int u[8];
+                        for (int k = sub_lane; k < total_k; k += 16) {
+                            typename D::Raw raw_nxt;
+                            const int kn = k + 16;
+                            if (kn < total_k) {
+                                raw_nxt = D::load_raw(w0, kn / F::ipb, F::step * (kn % F::ipb));
+                            }
+                            const typename D::W wv = D::decode(raw_cur, sgrid);
+                            const bool odd = (k & 16) != 0;
 #pragma unroll
-                            for (int q = 0; q < 8; ++q) u[q] = q8[q];
-                            so[j] += D::apply_u(wv, u, *reinterpret_cast<const float*>(&bx.ds));
-                        }
-                    } else {
-#pragma unroll 1
-                        for (int j = 0; j < cn; ++j) {
-                            const block_q8_1& bx = sx[(size_t) j * xb + k];
-                            const int* q8 = (const int*) bx.qs;
-                            int u[8];
-#pragma unroll
-                            for (int q = 0; q < 8; ++q) u[q] = q8[q];
-                            se[j] += D::apply_u(wv, u, *reinterpret_cast<const float*>(&bx.ds));
+                            for (int j = 0; j < NTC; ++j) {
+                                const int4 xa = sxq_lo[j * xb + k];
+                                const int4 xb4 = sxq_hi[j * xb + k];
+                                const int u[8] = {xa.x, xa.y, xa.z, xa.w, xb4.x, xb4.y, xb4.z, xb4.w};
+                                const float dotv = D::apply_u(wv, u, sxd[j * xb + k]);
+                                if (odd) so[j] += dotv; else se[j] += dotv;
+#if defined(__HIP_DEVICE_COMPILE__)
+                                if constexpr (NTC >= 2) __builtin_amdgcn_sched_barrier(0);
+#endif
+                            }
+                            if (kn < total_k) raw_cur = raw_nxt;
                         }
                     }
                 }
-            }
-            for (int j = 0; j < cn; ++j) {
-                float a = __fadd_rn(se[j], so[j]);
 #pragma unroll
-                for (int o = 8; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o, 16);
-                if (sub_lane == 0) res[j][i0] = a;
+                for (int j = 0; j < NTC; ++j) {
+                    float a = __fadd_rn(se[j], so[j]);
+#pragma unroll
+                    for (int o = 8; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o, 16);
+                    if (sub_lane == 0) res[j][i0] = a;
+                }
             }
+        };
+        switch (cn) {
+            case 1: run_cn(std::integral_constant<int, 1>{}); break;
+            case 2: run_cn(std::integral_constant<int, 2>{}); break;
+            case 3: run_cn(std::integral_constant<int, 3>{}); break;
+            default: run_cn(std::integral_constant<int, 4>{}); break;
         }
         __syncthreads();
         if (warp < cn) {
@@ -7489,8 +7599,9 @@ __global__ void __launch_bounds__(256) native_gu_fused16_nib_kernel(const unsign
 }
 #endif
 
-// IQ4_NL (20) down, n_ff=640 (total_k=40): 8-lane sub-warps (40/8 = 5 exact iters, 0% idle lanes vs 37.5% idle in 32-lane!),
-// SoA int4 LDS + pre-converted float d8 + <= 64 VGPRs (4 waves/SIMD, 0B spill) + exact Mode 7/11 FP32 tree -> 0 bitwise diffs.
+// IQ4_NL (20) down, n_ff=640 (total_k=40): 8-lane sub-warps (40/8 = 5 exact iters, 0% idle lanes),
+// addrspace(1) global_load_dwordx2 + all-5-step Raw HBM2 prefetch (5x MLP, compile-time k_off, 0 flat_load),
+// SoA int4 LDS + specialized cn=1..4 passes (0 v_cndmask) + <=64 VGPRs (4 waves/SIMD, 0B spill) + exact Mode 7/11 FP32 tree.
 __global__ void __launch_bounds__(256) native_down_lds8_iq4nl_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                      const int32_t* __restrict__ grp_start,
                                                                      const int32_t* __restrict__ n_groups,
@@ -7506,7 +7617,6 @@ __global__ void __launch_bounds__(256) native_down_lds8_iq4nl_kernel(const unsig
     const uint8_t* blob = (const uint8_t*) grp_ptr[g];
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const int nrow = (int) L.n_embd;
-    static constexpr int k_off[5] = { 0, 32, 16, 8, 24 };
     for (int c0 = e0; c0 < e1; c0 += LDS_DOWN_NT) {
         const int cn = min(LDS_DOWN_NT, e1 - c0);
         __syncthreads();
@@ -7520,46 +7630,56 @@ __global__ void __launch_bounds__(256) native_down_lds8_iq4nl_kernel(const unsig
             if ((k & 1) == 0) sxd[j][kbx] = __low2float(xk->ds);
         }
         __syncthreads();
-        for (int p = 0; p < 2; ++p) {   // 2 passes x 32 sub-warps = 64 rows per block (LDS_RB)
-            const int r0 = blockIdx.x * LDS_RB + p * 32 + sub_id;
-            if (r0 >= nrow) break;
-            const uint8_t* w0 = blob + L.down_off + (size_t) r0 * L.d_row;
-            float s0[LDS_DOWN_NT], s1[LDS_DOWN_NT];
+        auto run_cn = [&](auto ntc_c) {
+            constexpr int NTC = decltype(ntc_c)::value;
+            constexpr int k_off[5] = { 0, 32, 16, 8, 24 };
+#pragma unroll 1
+            for (int p = 0; p < 2; ++p) {   // 2 passes x 32 sub-warps = 64 rows per block (LDS_RB)
+                const int r0 = blockIdx.x * LDS_RB + p * 32 + sub_id;
+                if (r0 >= nrow) break;
+                const uint8_t* w0 = blob + L.down_off + (size_t) r0 * L.d_row;
+                // Issue all 5 raw IQ4_NL loads upfront (5x HBM2 MLP, 15 VGPRs, global_load_dwordx2 + ushort!).
+                typename S::Raw raw[5];
 #pragma unroll
-            for (int j = 0; j < LDS_DOWN_NT; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
-            // Exact 32-lane Mode 7/11 FP32 tree: ((k + (k+32)) + (k+16)) + ((k+8) + (k+24)), then 8-lane XOR 4,2,1.
-            // Only k+32 contracts with k inside Mode 11's loop; k+16, k+8, k+24 are cross-lane warp_sum adds (__fadd_rn).
-#pragma unroll 1
-            for (int st = 0; st < 5; ++st) {
-                const int k = sub_lane + k_off[st];
-                const int kbx = k >> 1;
-                const typename S::W wv = S::load(w0, kbx, 2 * (k & 1));
-                if (st < 2) {
-#pragma unroll 1
-                    for (int j = 0; j < cn; ++j) {
+                for (int st = 0; st < 5; ++st) {
+                    const int k = sub_lane + k_off[st];
+                    raw[st] = S::load_raw(w0, k >> 1, 2 * (k & 1));
+                }
+                float s0[NTC], s1[NTC];
+#pragma unroll
+                for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
+                // Exact 32-lane Mode 7/11 FP32 tree: ((k + (k+32)) + (k+16)) + ((k+8) + (k+24)), then 8-lane XOR 4,2,1.
+#pragma unroll
+                for (int st = 0; st < 5; ++st) {
+                    const int k = sub_lane + k_off[st];
+                    const int kbx = k >> 1;
+                    const typename S::W wv = S::decode(raw[st]);
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
                         const int4 x = sxq[j][k];
-                        s0[j] += S::apply_u(wv, make_int2(x.x, x.y), make_int2(x.z, x.w), sxd[j][kbx]);
+                        const float v = S::apply_u(wv, make_int2(x.x, x.y), make_int2(x.z, x.w), sxd[j][kbx]);
+                        if (st < 2) s0[j] += v;
+                        else if (st == 2) s0[j] = __fadd_rn(s0[j], v);
+                        else s1[j] = __fadd_rn(s1[j], v);
                     }
-                } else if (st == 2) {
-#pragma unroll 1
-                    for (int j = 0; j < cn; ++j) {
-                        const int4 x = sxq[j][k];
-                        s0[j] = __fadd_rn(s0[j], S::apply_u(wv, make_int2(x.x, x.y), make_int2(x.z, x.w), sxd[j][kbx]));
-                    }
-                } else {
-#pragma unroll 1
-                    for (int j = 0; j < cn; ++j) {
-                        const int4 x = sxq[j][k];
-                        s1[j] = __fadd_rn(s1[j], S::apply_u(wv, make_int2(x.x, x.y), make_int2(x.z, x.w), sxd[j][kbx]));
-                    }
+#if defined(__HIP_DEVICE_COMPILE__)
+                    __builtin_amdgcn_sched_barrier(0);
+#endif
+                }
+#pragma unroll
+                for (int j = 0; j < NTC; ++j) {
+                    float a = __fadd_rn(s0[j], s1[j]);
+#pragma unroll
+                    for (int o = 4; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o, 8);
+                    if (sub_lane == 0) out[(size_t) ent_dst[c0 + j] * L.n_embd + r0] = a;
                 }
             }
-            for (int j = 0; j < cn; ++j) {
-                float a = __fadd_rn(s0[j], s1[j]);
-#pragma unroll
-                for (int o = 4; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o, 8);
-                if (sub_lane == 0) out[(size_t) ent_dst[c0 + j] * L.n_embd + r0] = a;
-            }
+        };
+        switch (cn) {
+            case 1: run_cn(std::integral_constant<int, 1>{}); break;
+            case 2: run_cn(std::integral_constant<int, 2>{}); break;
+            case 3: run_cn(std::integral_constant<int, 3>{}); break;
+            default: run_cn(std::integral_constant<int, 4>{}); break;
         }
     }
 }

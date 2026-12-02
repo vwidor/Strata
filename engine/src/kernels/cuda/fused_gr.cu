@@ -4600,7 +4600,8 @@ __global__ void __launch_bounds__(THREADS) gr_norm_split_f16_kernel(GrMulti m, u
 #pragma unroll
     for (int j = 0; j < KS; ++j) {
         if (ok[j]) {
-            ss += r[j].x * r[j].x + r[j].y * r[j].y + r[j].z * r[j].z + r[j].w * r[j].w;
+            const float sq = r[j].x * r[j].x + r[j].y * r[j].y + r[j].z * r[j].z + r[j].w * r[j].w;
+            ss = __fadd_rn(ss, sq);
         }
     }
     const float v = warp_sum(ss);
@@ -4853,7 +4854,8 @@ __global__ void __launch_bounds__(THREADS) gr_up_f16_wave_kernel(GrMulti m, cons
                 x0 = fmaf(bo, 2.0f * sigmoidf_(ip / (float) HC), x0);
                 m.a[j].R_out[i] = x0;
             }
-            g[j][c][dd] = x0 * wn * rsc * sigmoidf_(mine);
+            const float x = x0 * wn * rsc;
+            g[j][c][dd] = x * sigmoidf_(mine);
         }
     }
     __syncthreads();

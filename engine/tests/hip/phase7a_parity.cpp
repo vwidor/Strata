@@ -801,12 +801,17 @@ bool test_pillar3_folded_f16_hc(cudaStream_t s) {
                 return false;
             }
             // Verify GR_SPLIT=6 (default) is 100% BITWISE IDENTICAL to GR_SPLIT=3!
-            if (std::memcmp(m3.data(), m6.data(), m3.size() * 4) != 0 ||
-                std::memcmp(lo3.data(), lo6.data(), lo3.size() * 4) != 0 ||
-                std::memcmp(io3.data(), io6.data(), io3.size() * 4) != 0 ||
-                std::memcmp(r3.data(), r6.data(), r3.size() * 4) != 0 ||
-                std::memcmp(q8_3.data(), q8_6.data(), q8_3.size()) != 0) {
-                std::fprintf(stderr, "FAIL Pillar 3: GR_SPLIT=6 differs bitwise from GR_SPLIT=3 at T=%d apply=%d!\n", T, (int) apply);
+            const bool eq_m = std::memcmp(m3.data(), m6.data(), m3.size() * 4) == 0;
+            const bool eq_lo = std::memcmp(lo3.data(), lo6.data(), lo3.size() * 4) == 0;
+            const bool eq_io = std::memcmp(io3.data(), io6.data(), io3.size() * 4) == 0;
+            const bool eq_r = std::memcmp(r3.data(), r6.data(), r3.size() * 4) == 0;
+            const bool eq_q8 = std::memcmp(q8_3.data(), q8_6.data(), q8_3.size()) == 0;
+            if (!eq_m || !eq_lo || !eq_io || !eq_r || !eq_q8) {
+                std::fprintf(stderr,
+                             "FAIL Pillar 3: GR_SPLIT=6 differs bitwise from GR_SPLIT=3 at T=%d apply=%d "
+                             "(eq: mix=%d lo=%d io=%d R=%d q8=%d | rel_l2: mix=%.3e lo=%.3e io=%.3e R=%.3e)!\n",
+                             T, (int) apply, (int) eq_m, (int) eq_lo, (int) eq_io, (int) eq_r, (int) eq_q8,
+                             rel_l2(m3, m6), rel_l2(lo3, lo6), rel_l2(io3, io6), rel_l2(r3, r6));
                 return false;
             }
             int nm = 0, nl = 0, ni = 0, nr = 0;

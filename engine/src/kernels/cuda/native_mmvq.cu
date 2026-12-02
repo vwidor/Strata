@@ -372,7 +372,7 @@ __global__ void native_q2_0_mmvq_kernel(const Q20Block* __restrict__ w,
 // unaligned 32-bit global loads directly instead of two 16-bit loads + shift + OR. Older targets and CUDA keep
 // the pinned pair of 16-bit loads and little-endian combine.
 __device__ __forceinline__ int load_int_b2(const void* ptr, int i32) {
-#if defined(__HIPCC__) && (defined(__gfx1200__) || defined(__gfx1201__))
+#if defined(__HIPCC__) && (defined(__gfx906__) || defined(__gfx1200__) || defined(__gfx1201__))
     int value;
     __builtin_memcpy(&value, static_cast<const uint16_t*>(ptr) + 2 * i32, sizeof(int));
     return value;
@@ -2577,7 +2577,7 @@ template<> struct WaveOpt<Q4KTraits> {
     static constexpr bool kHasDot2 = true;
     static constexpr bool kPipeX = false;
     static constexpr int kXqSize = 32 * 8;
-    struct W { int v00, v10, v01, v11; int sc0, sc1, m0, m1; float d, m; };
+    struct W { int v0, v1; uint32_t a01; float d, m; };
     struct X { int u0, u1, u2, u3; int dot2_0, dot2_1; float d8_0, d8_1; };
     __device__ static __forceinline__ int q4_idx(int bl, int q) {
         return (q & 3) | ((bl & 6) << 1) | ((((bl >> 3) ^ bl) & 1) << 4) |
@@ -2597,18 +2597,7 @@ template<> struct WaveOpt<Q4KTraits> {
         const uint16_t a0 = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
         const uint16_t a1 = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
         const float2 dmf = __half22float2(bq4->dm);
-        W r;
-        r.v00 = v0 & 0x0f0f0f0f;
-        r.v10 = v1 & 0x0f0f0f0f;
-        r.v01 = (v0 >> 4) & 0x0f0f0f0f;
-        r.v11 = (v1 >> 4) & 0x0f0f0f0f;
-        r.sc0 = int(a0 & 0xffu);
-        r.sc1 = int(a0 >> 8);
-        r.m0 = int(a1 & 0xffu);
-        r.m1 = int(a1 >> 8);
-        r.d = dmf.x;
-        r.m = dmf.y;
-        return r;
+        return W{v0, v1, uint32_t(a0) | (uint32_t(a1) << 16), dmf.x, dmf.y};
     }
     template<bool PRE_F32>
     __device__ static __forceinline__ X xload(const Q81Block* __restrict__ bq8, int iqs) {
@@ -2646,13 +2635,17 @@ template<> struct WaveOpt<Q4KTraits> {
                  sdot2[sb][q], sdot2[sb + 8][q], sxd[bl], sxd[bl + 1]};
     }
     __device__ static __forceinline__ float dot(const W& w, const X& x) {
-        const int dot1_0 = STRATA_DP4A(w.v10, x.u1, STRATA_DP4A(w.v00, x.u0, 0));
-        const int dot1_1 = STRATA_DP4A(w.v11, x.u3, STRATA_DP4A(w.v01, x.u2, 0));
+        const int dot1_0 = STRATA_DP4A(w.v1 & 0x0f0f0f0f, x.u1, STRATA_DP4A(w.v0 & 0x0f0f0f0f, x.u0, 0));
+        const int dot1_1 = STRATA_DP4A((w.v1 >> 4) & 0x0f0f0f0f, x.u3, STRATA_DP4A((w.v0 >> 4) & 0x0f0f0f0f, x.u2, 0));
+        const int sc0 = int(w.a01 & 0xffu);
+        const int sc1 = int((w.a01 >> 8) & 0xffu);
+        const int m0 = int((w.a01 >> 16) & 0xffu);
+        const int m1 = int(w.a01 >> 24);
         float sumf_d = 0.0f, sumf_m = 0.0f;
-        sumf_d += x.d8_0 * __mul24(dot1_0, w.sc0);
-        sumf_m += x.d8_0 * __mul24(x.dot2_0, w.m0);
-        sumf_d += x.d8_1 * __mul24(dot1_1, w.sc1);
-        sumf_m += x.d8_1 * __mul24(x.dot2_1, w.m1);
+        sumf_d += x.d8_0 * __mul24(dot1_0, sc0);
+        sumf_m += x.d8_0 * __mul24(x.dot2_0, m0);
+        sumf_d += x.d8_1 * __mul24(dot1_1, sc1);
+        sumf_m += x.d8_1 * __mul24(x.dot2_1, m1);
         return w.d * sumf_d - w.m * sumf_m;
     }
 };
@@ -2663,7 +2656,7 @@ template<> struct WaveOpt<Q5KTraits> {
     static constexpr bool kHasDot2 = true;
     static constexpr bool kPipeX = false;
     static constexpr int kXqSize = 32 * 8;
-    struct W { int v00, v10, v01, v11; int sc0, sc1, m0, m1; float d, m; };
+    struct W { int vl0, vl1, vh0, vh1; uint32_t a01; float d, m; };
     struct X { int u0, u1, u2, u3; int dot2_0, dot2_1; float d8_0, d8_1; };
     __device__ static __forceinline__ int q4_idx(int bl, int q) {
         return WaveOpt<Q4KTraits>::q4_idx(bl, q);
@@ -2684,18 +2677,7 @@ template<> struct WaveOpt<Q5KTraits> {
         const uint16_t a0 = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
         const uint16_t a1 = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
         const float2 dmf = __half22float2(bq5->dm);
-        W r;
-        r.v00 = (vl0 & 0x0f0f0f0f) | ((vh0 << 4) & 0x10101010);
-        r.v10 = (vl1 & 0x0f0f0f0f) | ((vh1 << 4) & 0x10101010);
-        r.v01 = ((vl0 >> 4) & 0x0f0f0f0f) | (((vh0 >> 1) << 4) & 0x10101010);
-        r.v11 = ((vl1 >> 4) & 0x0f0f0f0f) | (((vh1 >> 1) << 4) & 0x10101010);
-        r.sc0 = int(a0 & 0xffu);
-        r.sc1 = int(a0 >> 8);
-        r.m0 = int(a1 & 0xffu);
-        r.m1 = int(a1 >> 8);
-        r.d = dmf.x;
-        r.m = dmf.y;
-        return r;
+        return W{vl0, vl1, vh0, vh1, uint32_t(a0) | (uint32_t(a1) << 16), dmf.x, dmf.y};
     }
     template<bool PRE_F32>
     __device__ static __forceinline__ X xload(const Q81Block* __restrict__ bq8, int iqs) {
@@ -2733,13 +2715,21 @@ template<> struct WaveOpt<Q5KTraits> {
                  sdot2[sb][q], sdot2[sb + 8][q], sxd[bl], sxd[bl + 1]};
     }
     __device__ static __forceinline__ float dot(const W& w, const X& x) {
-        const int dot1_0 = STRATA_DP4A(w.v00, x.u0, STRATA_DP4A(w.v10, x.u1, 0));
-        const int dot1_1 = STRATA_DP4A(w.v01, x.u2, STRATA_DP4A(w.v11, x.u3, 0));
+        const int v00 = (w.vl0 & 0x0f0f0f0f) | ((w.vh0 << 4) & 0x10101010);
+        const int v10 = (w.vl1 & 0x0f0f0f0f) | ((w.vh1 << 4) & 0x10101010);
+        const int v01 = ((w.vl0 >> 4) & 0x0f0f0f0f) | (((w.vh0 >> 1) << 4) & 0x10101010);
+        const int v11 = ((w.vl1 >> 4) & 0x0f0f0f0f) | (((w.vh1 >> 1) << 4) & 0x10101010);
+        const int dot1_0 = STRATA_DP4A(v00, x.u0, STRATA_DP4A(v10, x.u1, 0));
+        const int dot1_1 = STRATA_DP4A(v01, x.u2, STRATA_DP4A(v11, x.u3, 0));
+        const int sc0 = int(w.a01 & 0xffu);
+        const int sc1 = int((w.a01 >> 8) & 0xffu);
+        const int m0 = int((w.a01 >> 16) & 0xffu);
+        const int m1 = int(w.a01 >> 24);
         float sumf_d = 0.0f, sumf_m = 0.0f;
-        sumf_d += x.d8_0 * __mul24(dot1_0, w.sc0);
-        sumf_m += x.d8_0 * __mul24(x.dot2_0, w.m0);
-        sumf_d += x.d8_1 * __mul24(dot1_1, w.sc1);
-        sumf_m += x.d8_1 * __mul24(x.dot2_1, w.m1);
+        sumf_d += x.d8_0 * __mul24(dot1_0, sc0);
+        sumf_m += x.d8_0 * __mul24(x.dot2_0, m0);
+        sumf_d += x.d8_1 * __mul24(dot1_1, sc1);
+        sumf_m += x.d8_1 * __mul24(x.dot2_1, m1);
         return w.d * sumf_d - w.m * sumf_m;
     }
 };
@@ -3081,7 +3071,7 @@ __global__ void native_mmvq_wave_ktiled_kernel(const typename F::Block* __restri
     for (int kbx0 = 0; kbx0 < blocks_per_row; kbx0 += BPIW) {
         const int kby0 = kbx0 * F::KBY;
         const int nb_tile = min(TILE_Q8, x_stride - kby0);
-#pragma unroll
+#pragma unroll 1
         for (int idx = tid; idx < TOTAL_Q; idx += 256) {
             const int q = idx & 3;
             const int b = idx >> 2;
@@ -3109,16 +3099,21 @@ __global__ void native_mmvq_wave_ktiled_kernel(const typename F::Block* __restri
                     wv[i] = WO::wload(w + std::size_t(wrow) * blocks_per_row + kbx, kqs);
                 }
             }
-            constexpr bool PIPE_X = ((WO::kPipeX && (R <= 2 || NCOLS <= 4)) || R == 1) && (NCOLS >= 2);
+            // Prevent LLVM LICM from hoisting NCOLS*3 per-token LDS base addresses out of kbx0 (~30 VGPRs saved!).
+            int lds_z = 0;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+            asm volatile("" : "+v"(lds_z));
+#endif
+            constexpr bool PIPE_X = WO::kPipeX && (R <= 2) && (NCOLS >= 2) && (NCOLS <= 4);
             if constexpr (PIPE_X) {
-                typename WO::X xv_cur = WO::xload_lds(sxq[0], sxd[0], D8_ONLY ? nullptr : sxs[0],
-                                                      HAS_DOT2 ? sdot2[0] : nullptr, sub_blk, kqs);
+                typename WO::X xv_cur = WO::xload_lds(sxq[lds_z], sxd[lds_z], D8_ONLY ? nullptr : sxs[lds_z],
+                                                      HAS_DOT2 ? sdot2[lds_z] : nullptr, sub_blk, kqs);
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j) {
                     typename WO::X xv_nxt;
                     if (j + 1 < NCOLS) {
-                        xv_nxt = WO::xload_lds(sxq[j + 1], sxd[j + 1], D8_ONLY ? nullptr : sxs[j + 1],
-                                               HAS_DOT2 ? sdot2[j + 1] : nullptr, sub_blk, kqs);
+                        xv_nxt = WO::xload_lds(sxq[j + 1 + lds_z], sxd[j + 1 + lds_z], D8_ONLY ? nullptr : sxs[j + 1 + lds_z],
+                                               HAS_DOT2 ? sdot2[j + 1 + lds_z] : nullptr, sub_blk, kqs);
                     }
 #pragma unroll
                     for (int i = 0; i < R; ++i) {
@@ -3130,13 +3125,13 @@ __global__ void native_mmvq_wave_ktiled_kernel(const typename F::Block* __restri
             } else {
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j) {
-                    const typename WO::X xv = WO::xload_lds(sxq[j], sxd[j], D8_ONLY ? nullptr : sxs[j],
-                                                            HAS_DOT2 ? sdot2[j] : nullptr, sub_blk, kqs);
+                    const typename WO::X xv = WO::xload_lds(sxq[j + lds_z], sxd[j + lds_z], D8_ONLY ? nullptr : sxs[j + lds_z],
+                                                            HAS_DOT2 ? sdot2[j + lds_z] : nullptr, sub_blk, kqs);
 #pragma unroll
                     for (int i = 0; i < R; ++i) {
                         if (row0 + i < n_out) tmp[j][i] += WO::dot(wv[i], xv);
                     }
-                    if constexpr (NCOLS >= 4) __builtin_amdgcn_sched_barrier(0);
+                    if constexpr (NCOLS >= 3) __builtin_amdgcn_sched_barrier(0);
                 }
             }
         }
@@ -3408,12 +3403,12 @@ void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, 
                     return;
                 }
             } else if (mode == 2 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 9) {
-                // Default gfx906 path (mode == 5): zero-div, zero-bank-conflict, SHARE_X pipelined K-tiled wave64
-                // across Q6_K, Q4_K, Q5_K, IQ4_XS, and Q8_0 for NCOLS >= 3 (and R=4 diagnostic via mode == 8).
+                // Default gfx906 path (mode == 5): zero-div, zero-bank-conflict, SHARE_X <=64-VGPR K-tiled wave64
+                // across Q6_K, Q4_K, Q5_K, IQ4_XS, and Q8_0 (and R=4 / R=1 diagnostics via mode == 8 / 9).
                 const bool auto_ktiled = (mode != 2 && mode != 4 && mode != 5) ||
-                    (NCOLS >= 3 && (is_q6k || is_q80 ||
-                                    (mode == 4 && is_q5k) ||
-                                    (mode == 5 && (is_q4k || is_q5k || is_iq4xs))));
+                    (is_q6k || is_q80 ||
+                     (mode == 4 && is_q5k && NCOLS >= 3) ||
+                     (mode == 5 && (is_q4k || is_q5k || (is_iq4xs && NCOLS >= 3))));
                 if constexpr (NCOLS <= 8) {
                     if (auto_ktiled) {
                         const int r_pick = (mode == 9) ? 1 : (mode == 8) ? 4 : 2;
@@ -3717,7 +3712,7 @@ __global__ void native_q8_0_packed_wave_kernel(const int8_t* __restrict__ qs, co
     float tmp[NCOLS][R] = {};
     for (int kbx0 = 0; kbx0 < nb; kbx0 += BPIW) {
         const int nb_tile = min(BPIW, nb - kbx0);
-#pragma unroll
+#pragma unroll 1
         for (int idx = tid; idx < TOTAL_Q; idx += 256) {
             const int q = idx & 3;
             const int b = idx >> 2;
@@ -3748,17 +3743,21 @@ __global__ void native_q8_0_packed_wave_kernel(const int8_t* __restrict__ qs, co
                     d0[i] = __half2float(dpl[block]);
                 }
             }
-            constexpr bool PIPE_X = (R <= 2 || NCOLS <= 4) && (NCOLS >= 2);
+            int lds_z = 0;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+            asm volatile("" : "+v"(lds_z));
+#endif
+            constexpr bool PIPE_X = (R <= 2 && NCOLS <= 6 && NCOLS >= 2);
             if constexpr (PIPE_X) {
-                int2 u_cur = reinterpret_cast<const int2*>(sxq[0][sub_blk])[qpair];
-                float d_cur = sxd[0][sub_blk];
+                int2 u_cur = reinterpret_cast<const int2*>(sxq[lds_z][sub_blk])[qpair];
+                float d_cur = sxd[lds_z][sub_blk];
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j) {
                     int2 u_nxt{};
                     float d_nxt = 0.0f;
                     if (j + 1 < NCOLS) {
-                        u_nxt = reinterpret_cast<const int2*>(sxq[j + 1][sub_blk])[qpair];
-                        d_nxt = sxd[j + 1][sub_blk];
+                        u_nxt = reinterpret_cast<const int2*>(sxq[j + 1 + lds_z][sub_blk])[qpair];
+                        d_nxt = sxd[j + 1 + lds_z][sub_blk];
                     }
 #pragma unroll
                     for (int i = 0; i < R; ++i) {
@@ -3775,8 +3774,8 @@ __global__ void native_q8_0_packed_wave_kernel(const int8_t* __restrict__ qs, co
             } else {
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j) {
-                    const int2 u = reinterpret_cast<const int2*>(sxq[j][sub_blk])[qpair];
-                    const float d1 = sxd[j][sub_blk];
+                    const int2 u = reinterpret_cast<const int2*>(sxq[j + lds_z][sub_blk])[qpair];
+                    const float d1 = sxd[j + lds_z][sub_blk];
 #pragma unroll
                     for (int i = 0; i < R; ++i) {
                         if (row0 + i < n_out) {
@@ -4217,7 +4216,7 @@ __global__ void native_q6_k_packed_wave_kernel(const int* __restrict__ ql, const
     for (int kbx0 = 0; kbx0 < nb; kbx0 += BPIW) {
         const int kby0 = kbx0 * 8;
         const int nb_tile = min(TILE_Q8, x_stride - kby0);
-#pragma unroll
+#pragma unroll 1
         for (int idx = tid; idx < TOTAL_Q; idx += 256) {
             const int q = idx & 3;
             const int b = idx >> 2;
@@ -4264,21 +4263,25 @@ __global__ void native_q6_k_packed_wave_kernel(const int* __restrict__ ql, const
                     }
                 }
             }
-            constexpr bool PIPE_X = (R <= 2 || NCOLS <= 4) && (NCOLS >= 2);
+            int lds_z = 0;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+            asm volatile("" : "+v"(lds_z));
+#endif
+            constexpr bool PIPE_X = (R <= 2 && NCOLS <= 4 && NCOLS >= 2);
             if constexpr (PIPE_X) {
-                int u0_c = sxq[0][sbl0 * 8 + q_lane];
-                int u1_c = sxq[0][(sbl0 + 4) * 8 + q_lane];
-                float d0_c = sxd[0][bq8_offset];
-                float d1_c = sxd[0][bq8_offset + 2];
+                int u0_c = sxq[lds_z][sbl0 * 8 + q_lane];
+                int u1_c = sxq[lds_z][(sbl0 + 4) * 8 + q_lane];
+                float d0_c = sxd[lds_z][bq8_offset];
+                float d1_c = sxd[lds_z][bq8_offset + 2];
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j) {
                     int u0_n = 0, u1_n = 0;
                     float d0_n = 0.0f, d1_n = 0.0f;
                     if (j + 1 < NCOLS) {
-                        u0_n = sxq[j + 1][sbl0 * 8 + q_lane];
-                        u1_n = sxq[j + 1][(sbl0 + 4) * 8 + q_lane];
-                        d0_n = sxd[j + 1][bq8_offset];
-                        d1_n = sxd[j + 1][bq8_offset + 2];
+                        u0_n = sxq[j + 1 + lds_z][sbl0 * 8 + q_lane];
+                        u1_n = sxq[j + 1 + lds_z][(sbl0 + 4) * 8 + q_lane];
+                        d0_n = sxd[j + 1 + lds_z][bq8_offset];
+                        d1_n = sxd[j + 1 + lds_z][bq8_offset + 2];
                     }
 #pragma unroll
                     for (int i = 0; i < R; ++i) {
@@ -4295,10 +4298,10 @@ __global__ void native_q6_k_packed_wave_kernel(const int* __restrict__ ql, const
             } else {
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j) {
-                    const int u0 = sxq[j][sbl0 * 8 + q_lane];
-                    const int u1 = sxq[j][(sbl0 + 4) * 8 + q_lane];
-                    const float d8_0 = sxd[j][bq8_offset];
-                    const float d8_1 = sxd[j][bq8_offset + 2];
+                    const int u0 = sxq[j + lds_z][sbl0 * 8 + q_lane];
+                    const int u1 = sxq[j + lds_z][(sbl0 + 4) * 8 + q_lane];
+                    const float d8_0 = sxd[j + lds_z][bq8_offset];
+                    const float d8_1 = sxd[j + lds_z][bq8_offset + 2];
 #pragma unroll
                     for (int i = 0; i < R; ++i) {
                         if (row0 + i < n_out) {
@@ -4308,7 +4311,7 @@ __global__ void native_q6_k_packed_wave_kernel(const int* __restrict__ ql, const
                             tmp[j][i] += dw[i] * sumf;
                         }
                     }
-                    if constexpr (NCOLS >= 4) __builtin_amdgcn_sched_barrier(0);
+                    if constexpr (NCOLS >= 3) __builtin_amdgcn_sched_barrier(0);
                 }
             }
         }
