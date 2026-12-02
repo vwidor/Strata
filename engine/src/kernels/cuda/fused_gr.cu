@@ -4646,7 +4646,7 @@ __global__ void __launch_bounds__(Q8W_THREADS) gr_down_f16_wave_kernel(GrMulti m
         ssg[t * Q8W_NKC + kc] = s;
     }
 
-    // Phase 2B: Coalesced 128-bit BF16 down loads -> hoisted FP16 unpack -> v_dot2_f32_f16 across 2 rows at a time.
+    // Phase 2B: Coalesced 128-bit BF16 down loads -> hoisted FP16 unpack -> v_dot2_f32_f16 (1 row at a time -> <= 64 VGPRs = 2x occupancy!).
     const int row0 = (rg * Q8W_HW + hw) * Q8W_RPW;
     const int bl0 = hl >> 2;
     const int bl1 = 8 + (hl >> 2);
@@ -4654,22 +4654,15 @@ __global__ void __launch_bounds__(Q8W_THREADS) gr_down_f16_wave_kernel(GrMulti m
     const int off1 = 256 + hl * 8;
 
 #pragma unroll 1
-    for (int p = 0; p < Q8W_RPW; p += 2) {
-        const int r0 = row0 + p, r1 = row0 + p + 1;
+    for (int p = 0; p < Q8W_RPW; ++p) {
+        const int r0 = row0 + p;
         const uint4* w4_0 = reinterpret_cast<const uint4*>(m.a[0].w_down + (size_t) r0 * D + (size_t) kc * Q8W_KC);
-        const uint4* w4_1 = reinterpret_cast<const uint4*>(m.a[0].w_down + (size_t) r1 * D + (size_t) kc * Q8W_KC);
         const Bf16x8 u0a = unpack8(__ldg(w4_0 + hl));
         const Bf16x8 u0b = unpack8(__ldg(w4_0 + hl + 32));
-        const Bf16x8 u1a = unpack8(__ldg(w4_1 + hl));
-        const Bf16x8 u1b = unpack8(__ldg(w4_1 + hl + 32));
         const strata_gr_f16x2 w0a0 = gr_f2h2(u0a.a.x, u0a.a.y), w0a1 = gr_f2h2(u0a.a.z, u0a.a.w);
         const strata_gr_f16x2 w0a2 = gr_f2h2(u0a.b.x, u0a.b.y), w0a3 = gr_f2h2(u0a.b.z, u0a.b.w);
         const strata_gr_f16x2 w0b0 = gr_f2h2(u0b.a.x, u0b.a.y), w0b1 = gr_f2h2(u0b.a.z, u0b.a.w);
         const strata_gr_f16x2 w0b2 = gr_f2h2(u0b.b.x, u0b.b.y), w0b3 = gr_f2h2(u0b.b.z, u0b.b.w);
-        const strata_gr_f16x2 w1a0 = gr_f2h2(u1a.a.x, u1a.a.y), w1a1 = gr_f2h2(u1a.a.z, u1a.a.w);
-        const strata_gr_f16x2 w1a2 = gr_f2h2(u1a.b.x, u1a.b.y), w1a3 = gr_f2h2(u1a.b.z, u1a.b.w);
-        const strata_gr_f16x2 w1b0 = gr_f2h2(u1b.a.x, u1b.a.y), w1b1 = gr_f2h2(u1b.a.z, u1b.a.w);
-        const strata_gr_f16x2 w1b2 = gr_f2h2(u1b.b.x, u1b.b.y), w1b3 = gr_f2h2(u1b.b.z, u1b.b.w);
 #pragma unroll 1
         for (int k = 0; k < T; ++k) {
             const uint4 x0_raw = *reinterpret_cast<const uint4*>(&xs_h[k][off0]);
@@ -4687,24 +4680,9 @@ __global__ void __launch_bounds__(Q8W_THREADS) gr_down_f16_wave_kernel(GrMulti m
             b0 = gr_fdot2(w0b2, x1[2], b0);
             b0 = gr_fdot2(w0b3, x1[3], b0);
             float v0 = fmaf(a0, sc0, b0 * sc1);
-            float a1 = gr_fdot2(w1a0, x0[0], 0.0f);
-            a1 = gr_fdot2(w1a1, x0[1], a1);
-            a1 = gr_fdot2(w1a2, x0[2], a1);
-            a1 = gr_fdot2(w1a3, x0[3], a1);
-            float b1 = gr_fdot2(w1b0, x1[0], 0.0f);
-            b1 = gr_fdot2(w1b1, x1[1], b1);
-            b1 = gr_fdot2(w1b2, x1[2], b1);
-            b1 = gr_fdot2(w1b3, x1[3], b1);
-            float v1 = fmaf(a1, sc0, b1 * sc1);
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
-                v0 += __shfl_xor(v0, o);
-                v1 += __shfl_xor(v1, o);
-            }
-            if (hl == 0) {
-                part[((size_t) k * Q8W_NKC + kc) * PR + r0] = v0;
-                part[((size_t) k * Q8W_NKC + kc) * PR + r1] = v1;
-            }
+            for (int o = 16; o > 0; o >>= 1) v0 += __shfl_xor(v0, o);
+            if (hl == 0) part[((size_t) k * Q8W_NKC + kc) * PR + r0] = v0;
         }
     }
 #else

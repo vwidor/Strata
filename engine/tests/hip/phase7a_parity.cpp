@@ -196,13 +196,13 @@ bool test_pillar1_q6k_dense(cudaStream_t s) {
         std::vector<float> a((size_t) T * n_out), b((size_t) T * n_out);
         CK(cudaStreamSynchronize(s));
         CK(cudaMemcpy(a.data(), dy_ref, a.size() * 4, cudaMemcpyDeviceToHost));
-        for (int r : {2, 4}) {
+        for (int r : {1, 2, 3, 4}) {
             native_q6_k_set_pack_rows(r);
             native_q6_k_mmvq(dw_pk, dx, dy_got, n_in, n_out, T, s);
             CK(cudaStreamSynchronize(s));
             CK(cudaMemcpy(b.data(), dy_got, b.size() * 4, cudaMemcpyDeviceToHost));
             if (std::memcmp(a.data(), b.data(), a.size() * 4) != 0) {
-                std::fprintf(stderr, "FAIL Pillar 1A Q6_K packed MMVQ T=%d R=%d differs!\n", T, r);
+                std::fprintf(stderr, "FAIL Pillar 1A Q6_K packed MMVQ T=%d mode=%d differs!\n", T, r);
                 return false;
             }
         }
@@ -275,12 +275,14 @@ bool test_pillar1_q6k_dense(cudaStream_t s) {
 
     for (int T : {1, 4, 6, 8}) {
         const double t_raw = bench_us(s, 5, 40, [&] { native_q6_k_mmvq(dw_raw, dx, dy_ref, n_in, n_out, T, s); });
+        native_q6_k_set_pack_rows(1);
+        const double t_n1 = bench_us(s, 5, 40, [&] { native_q6_k_mmvq(dw_pk, dx, dy_got, n_in, n_out, T, s); });
+        native_q6_k_set_pack_rows(3);
+        const double t_n2 = bench_us(s, 5, 40, [&] { native_q6_k_mmvq(dw_pk, dx, dy_got, n_in, n_out, T, s); });
         native_q6_k_set_pack_rows(2);
         const double t_pk2 = bench_us(s, 5, 40, [&] { native_q6_k_mmvq(dw_pk, dx, dy_got, n_in, n_out, T, s); });
-        native_q6_k_set_pack_rows(4);
-        const double t_pk4 = bench_us(s, 5, 40, [&] { native_q6_k_mmvq(dw_pk, dx, dy_got, n_in, n_out, T, s); });
-        std::printf("  BENCH Q6_K 2560x10240 T=%d: raw=%.1f us | pk_R2=%.1f us (%.2fx) | pk_R4=%.1f us (%.2fx)\n",
-                    T, t_raw, t_pk2, t_raw / t_pk2, t_pk4, t_raw / t_pk4);
+        std::printf("  BENCH Q6_K 2560x10240 T=%d: raw=%.1f | nol_R1=%.1f (%.2fx) | nol_R2=%.1f (%.2fx) | lds_R2=%.1f (%.2fx) us\n",
+                    T, t_raw, t_n1, t_raw / t_n1, t_n2, t_raw / t_n2, t_pk2, t_raw / t_pk2);
     }
     for (int T : {4, 6, 8}) {
         const double t_rp = bench_us(s, 5, 40, [&] { native_mmvq_pair(14, dw_raw_k, dw_raw_k, dx, dy_got, dy2_got, n_in, n_out_kv, T, s); });
@@ -367,7 +369,7 @@ bool test_pillar1_q4k_iq4xs(cudaStream_t s) {
             return bench_us(s, 5, 40, [&] { native_q4_k_mmvq(dw_q4, dx, dy_got, n_in, n_q4, T, s); });
         };
         const double q2 = run_q4(2), q4 = run_q4(4), q5 = run_q4(5), q7 = run_q4(7), q8 = run_q4(8);
-        std::printf("  BENCH Q4_K   2560x6144  T=%d: v2=2 %.1f | v2=4(t32R2) %.1f (%.2fx) | v2=5(t32R4) %.1f (%.2fx) | v2=7 %.1f | v2=8 %.1f us\n",
+        std::printf("  BENCH Q4_K   2560x6144  T=%d: v2=2 %.1f | v2=4(nolR2) %.1f (%.2fx) | v2=5(hyb) %.1f (%.2fx) | v2=7 %.1f | v2=8 %.1f us\n",
                     T, q2, q4, q2 / q4, q5, q2 / q5, q7, q8);
     }
     for (int T : {1, 4, 6, 8}) {
@@ -376,7 +378,7 @@ bool test_pillar1_q4k_iq4xs(cudaStream_t s) {
             return bench_us(s, 5, 40, [&] { native_iq4_xs_mmvq(dw_iq, dx, dy_got, n_in, n_iq, T, s); });
         };
         const double i2 = run_iq(2), i4 = run_iq(4), i5 = run_iq(5), i7 = run_iq(7), i8 = run_iq(8);
-        std::printf("  BENCH IQ4_XS 2560x12288 T=%d: v2=2 %.1f | v2=4(t32R2) %.1f (%.2fx) | v2=5(t32R4) %.1f (%.2fx) | v2=7 %.1f | v2=8 %.1f us\n",
+        std::printf("  BENCH IQ4_XS 2560x12288 T=%d: v2=2 %.1f | v2=4(nolR2) %.1f (%.2fx) | v2=5(hyb) %.1f (%.2fx) | v2=7 %.1f | v2=8 %.1f us\n",
                     T, i2, i4, i2 / i4, i5, i2 / i5, i7, i8);
     }
 
@@ -560,16 +562,16 @@ bool test_pillar2_bitplane_head(cudaStream_t s) {
             native_q6_k_mmvq(dw_pk_std, dx, d_logits_ref, n_in, n_out, T, s);
             argmax_rows_nf(d_logits_ref, T, n_out, d_arg_scratch, d_tok_ref, d_nf, s);
         });
-        native_q6_k_set_pack_rows(4);
-        const double t_pk4 = bench_us(s, 3, 25, [&] {
+        native_q6_k_set_pack_rows(3);
+        const double t_nol2 = bench_us(s, 3, 25, [&] {
             native_q6_k_mmvq(dw_pk_std, dx, d_logits_ref, n_in, n_out, T, s);
             argmax_rows_nf(d_logits_ref, T, n_out, d_arg_scratch, d_tok_ref, d_nf, s);
         });
         const double t_bp = bench_us(s, 3, 25, [&] {
             vhead_bitplane_argmax(bp, dx, T, d_tok_bp, s, d_nf, kNonfiniteBlocks);
         });
-        std::printf("  BENCH LM Head 2560x248320 T=%d: Q6P_R2=%.1f us | Q6P_R4=%.1f us | BITPLANE=%.1f us (%.2fx vs R2)\n",
-                    T, t_pk2, t_pk4, t_bp, t_pk2 / t_bp);
+        std::printf("  BENCH LM Head 2560x248320 T=%d: Q6P_ldsR2=%.1f | Q6P_nolR2=%.1f | BITPLANE_nolR2=%.1f us (%.2fx vs ldsR2)\n",
+                    T, t_pk2, t_nol2, t_bp, t_pk2 / t_bp);
     }
 
     native_q6_k_set_pack_rows(2);
@@ -761,10 +763,10 @@ int main() {
     CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
 
     bool ok = true;
-    ok = ok && test_pillar1_q6k_dense(s);
-    ok = ok && test_pillar1_q4k_iq4xs(s);
-    ok = ok && test_pillar2_bitplane_head(s);
-    ok = ok && test_pillar3_folded_f16_hc(s);
+    ok = test_pillar1_q6k_dense(s) && ok;
+    ok = test_pillar1_q4k_iq4xs(s) && ok;
+    ok = test_pillar2_bitplane_head(s) && ok;
+    ok = test_pillar3_folded_f16_hc(s) && ok;
 
     CK(cudaStreamDestroy(s));
     if (!ok) {
