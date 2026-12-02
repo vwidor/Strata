@@ -3890,7 +3890,7 @@ __global__ void native_q6_k_packed_nol_wave_kernel(const int* __restrict__ ql, c
                     tmp[j][i] += dw[i] * sumf;
                 }
             }
-            if constexpr (NCOLS >= 4) __builtin_amdgcn_sched_barrier(0);
+            if constexpr (R >= 2 && NCOLS >= 4) __builtin_amdgcn_sched_barrier(0);
         }
     }
 #pragma unroll
@@ -4024,6 +4024,7 @@ __global__ void native_q6_k_packed_wave_kernel(const int* __restrict__ ql, const
         __syncthreads();
         if (row0 < n_out) {
             const int sb_lim = min(TILE_SB, nb - kbx0);
+#pragma unroll 1
             for (int sb_step = sub_blk; sb_step < sb_lim; sb_step += 2) {
                 const int kbx = kbx0 + sb_step;
                 const int bq8_offset = sb_step * 8 + bq8_in_sb;

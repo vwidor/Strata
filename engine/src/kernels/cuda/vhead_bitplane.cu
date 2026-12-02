@@ -755,7 +755,6 @@ __global__ void vhead_stage1_gfx906_q6k_kernel(
     constexpr int BPIW = 2;
     constexpr int TILE_Q8 = 16;
     __shared__ int sxq[NCOLS][TILE_Q8][8];
-    __shared__ int s61[NCOLS][TILE_Q8][8];
     __shared__ float sxd_h[NCOLS][TILE_Q8];
     __shared__ float s_xnorm[NCOLS];
 
@@ -786,12 +785,8 @@ __global__ void vhead_stage1_gfx906_q6k_kernel(
             const int bl = b - j * nb_tile;
             const Q81Block& bx = x[(size_t) j * x_stride + kby0 + bl];
             const int* src = reinterpret_cast<const int*>(bx.qs);
-            const int u0 = src[q];
-            const int u1 = src[q + 4];
-            sxq[j][bl][q] = u0;
-            sxq[j][bl][q + 4] = u1;
-            s61[j][bl][q] = 61 * STRATA_DP4A(0x01010101, u0, 0);
-            s61[j][bl][q + 4] = 61 * STRATA_DP4A(0x01010101, u1, 0);
+            sxq[j][bl][q] = src[q];
+            sxq[j][bl][q + 4] = src[q + 4];
             if (q == 0) sxd_h[j][bl] = 0.5f * __low2float(bx.ds);
         }
         __syncthreads();
@@ -801,21 +796,20 @@ __global__ void vhead_stage1_gfx906_q6k_kernel(
             for (int i = 0; i < R; ++i) {
                 if (row0 + i < n_out) {
                     const size_t block = (size_t) (row0 + i) * nb + kbx;
-                    const int vl = __ldg(u4_pl + block * 32 + iqs);
-                    const int v0 = vl & 0x0f0f0f0f;
-                    const int v1 = (vl >> 4) & 0x0f0f0f0f;
-                    const int sc0 = sc_pl[block * 16 + scale_offset];
-                    const int sc1 = sc_pl[block * 16 + scale_offset + 4];
+                    const uint32_t vl = (uint32_t) __ldg(u4_pl + block * 32 + iqs);
+                    // Exact signed int8_t bytes (8*u4 - 61) in [-61, +59]: zero cross-byte carry, zero s61 DP4A!
+                    const int w0 = (int) ((((vl & 0x0f0f0f0fu) << 3) + 0x43434343u) ^ 0x80808080u);
+                    const int w1 = (int) ((((vl >> 1) & 0x78787878u) + 0x43434343u) ^ 0x80808080u);
                     const float d = __half2float(d_pl[block]);
+                    const float ds0 = d * (float) sc_pl[block * 16 + scale_offset];
+                    const float ds1 = d * (float) sc_pl[block * 16 + scale_offset + 4];
 #pragma unroll
                     for (int j = 0; j < NCOLS; ++j) {
                         const int u0 = sxq[j][bq8_offset][q_lane];
                         const int u1 = sxq[j][bq8_offset + 2][q_lane];
-                        const int t0 = (STRATA_DP4A(v0, u0, 0) << 3) - s61[j][bq8_offset][q_lane];
-                        const int t1 = (STRATA_DP4A(v1, u1, 0) << 3) - s61[j][bq8_offset + 2][q_lane];
-                        float sumf = sxd_h[j][bq8_offset] * (float) (t0 * sc0);
-                        sumf = fmaf(sxd_h[j][bq8_offset + 2], (float) (t1 * sc1), sumf);
-                        tmp[j][i] = fmaf(d, sumf, tmp[j][i]);
+                        const float p0 = sxd_h[j][bq8_offset] * (float) STRATA_DP4A(w0, u0, 0);
+                        const float p1 = sxd_h[j][bq8_offset + 2] * (float) STRATA_DP4A(w1, u1, 0);
+                        tmp[j][i] = fmaf(ds1, p1, fmaf(ds0, p0, tmp[j][i]));
                         if constexpr (NCOLS >= 4) __builtin_amdgcn_sched_barrier(0);
                     }
                     __builtin_amdgcn_sched_barrier(0);
@@ -909,6 +903,7 @@ __global__ void vhead_stage1_gfx906_q6k_ldsr2_kernel(
         __syncthreads();
         if (row0 < n_out) {
             const int sb_lim = min(TILE_SB, nb - kbx0);
+#pragma unroll 1
             for (int sb_step = sub_blk; sb_step < sb_lim; sb_step += 2) {
                 const int kbx = kbx0 + sb_step;
                 const int bq8_off = sb_step * 8 + bq8_in_sb;
@@ -916,23 +911,19 @@ __global__ void vhead_stage1_gfx906_q6k_ldsr2_kernel(
                 for (int i = 0; i < R; ++i) {
                     if (row0 + i < n_out) {
                         const size_t block = (size_t) (row0 + i) * nb + kbx;
-                        const int vl = __ldg(u4_pl + block * 32 + iqs);
-                        const int v0 = vl & 0x0f0f0f0f;
-                        const int v1 = (vl >> 4) & 0x0f0f0f0f;
-                        const int sc0 = sc_pl[block * 16 + scale_offset];
-                        const int sc1 = sc_pl[block * 16 + scale_offset + 4];
+                        const uint32_t vl = (uint32_t) __ldg(u4_pl + block * 32 + iqs);
+                        const int w0 = (int) ((((vl & 0x0f0f0f0fu) << 3) + 0x43434343u) ^ 0x80808080u);
+                        const int w1 = (int) ((((vl >> 1) & 0x78787878u) + 0x43434343u) ^ 0x80808080u);
                         const float d = __half2float(d_pl[block]);
+                        const float ds0 = d * (float) sc_pl[block * 16 + scale_offset];
+                        const float ds1 = d * (float) sc_pl[block * 16 + scale_offset + 4];
 #pragma unroll
                         for (int j = 0; j < NCOLS; ++j) {
                             const int u0 = sxq[j][bq8_off][q_lane];
                             const int u1 = sxq[j][bq8_off + 2][q_lane];
-                            const int s0 = 61 * STRATA_DP4A(0x01010101, u0, 0);
-                            const int s1 = 61 * STRATA_DP4A(0x01010101, u1, 0);
-                            const int t0 = (STRATA_DP4A(v0, u0, 0) << 3) - s0;
-                            const int t1 = (STRATA_DP4A(v1, u1, 0) << 3) - s1;
-                            float sumf = sxd_h[j][bq8_off] * (float) (t0 * sc0);
-                            sumf = fmaf(sxd_h[j][bq8_off + 2], (float) (t1 * sc1), sumf);
-                            tmp[j][i] = fmaf(d, sumf, tmp[j][i]);
+                            const float p0 = sxd_h[j][bq8_off] * (float) STRATA_DP4A(w0, u0, 0);
+                            const float p1 = sxd_h[j][bq8_off + 2] * (float) STRATA_DP4A(w1, u1, 0);
+                            tmp[j][i] = fmaf(ds1, p1, fmaf(ds0, p0, tmp[j][i]));
                             if constexpr (NCOLS >= 4) __builtin_amdgcn_sched_barrier(0);
                         }
                         __builtin_amdgcn_sched_barrier(0);
@@ -1011,23 +1002,23 @@ __global__ void vhead_stage1_gfx906_q6k_nol_kernel(
     float tmp1[NCOLS] = {};
     for (int kbx = sub_blk; kbx < nb; kbx += 2) {
         const size_t blk0 = (size_t) row0 * nb + kbx;
-        const int vl0 = __ldg(u4_pl + blk0 * 32 + iqs);
-        const int v00 = vl0 & 0x0f0f0f0f;
-        const int v01 = (vl0 >> 4) & 0x0f0f0f0f;
-        const int sc00 = sc_pl[blk0 * 16 + scale_offset];
-        const int sc01 = sc_pl[blk0 * 16 + scale_offset + 4];
+        const uint32_t vl0 = (uint32_t) __ldg(u4_pl + blk0 * 32 + iqs);
+        const int w00 = (int) ((((vl0 & 0x0f0f0f0fu) << 3) + 0x43434343u) ^ 0x80808080u);
+        const int w01 = (int) ((((vl0 >> 1) & 0x78787878u) + 0x43434343u) ^ 0x80808080u);
         const float d0 = __half2float(d_pl[blk0]);
+        const float ds00 = d0 * (float) sc_pl[blk0 * 16 + scale_offset];
+        const float ds01 = d0 * (float) sc_pl[blk0 * 16 + scale_offset + 4];
 
-        int v10 = 0, v11 = 0, sc10 = 0, sc11 = 0;
-        float d1 = 0.0f;
+        int w10 = 0, w11 = 0;
+        float ds10 = 0.0f, ds11 = 0.0f;
         if (has1) {
             const size_t blk1 = (size_t) (row0 + 1) * nb + kbx;
-            const int vl1 = __ldg(u4_pl + blk1 * 32 + iqs);
-            v10 = vl1 & 0x0f0f0f0f;
-            v11 = (vl1 >> 4) & 0x0f0f0f0f;
-            sc10 = sc_pl[blk1 * 16 + scale_offset];
-            sc11 = sc_pl[blk1 * 16 + scale_offset + 4];
-            d1 = __half2float(d_pl[blk1]);
+            const uint32_t vl1 = (uint32_t) __ldg(u4_pl + blk1 * 32 + iqs);
+            w10 = (int) ((((vl1 & 0x0f0f0f0fu) << 3) + 0x43434343u) ^ 0x80808080u);
+            w11 = (int) ((((vl1 >> 1) & 0x78787878u) + 0x43434343u) ^ 0x80808080u);
+            const float d1 = __half2float(d_pl[blk1]);
+            ds10 = d1 * (float) sc_pl[blk1 * 16 + scale_offset];
+            ds11 = d1 * (float) sc_pl[blk1 * 16 + scale_offset + 4];
         }
 
         const int kby = kbx * 8 + bq8_in_sb;
@@ -1039,16 +1030,12 @@ __global__ void vhead_stage1_gfx906_q6k_nol_kernel(
             const int u1 = reinterpret_cast<const int*>(b1.qs)[q_lane];
             const float d8_0 = 0.5f * __low2float(b0.ds);
             const float d8_1 = 0.5f * __low2float(b1.ds);
-            const int s61_0 = 61 * STRATA_DP4A(0x01010101, u0, 0);
-            const int s61_1 = 61 * STRATA_DP4A(0x01010101, u1, 0);
 
-            const int t00 = (STRATA_DP4A(v00, u0, 0) << 3) - s61_0;
-            const int t01 = (STRATA_DP4A(v01, u1, 0) << 3) - s61_1;
-            tmp0[j] = fmaf(d0, fmaf(d8_1, (float) (t01 * sc01), d8_0 * (float) (t00 * sc00)), tmp0[j]);
+            tmp0[j] = fmaf(ds01, d8_1 * (float) STRATA_DP4A(w01, u1, 0),
+                           fmaf(ds00, d8_0 * (float) STRATA_DP4A(w00, u0, 0), tmp0[j]));
             if (has1) {
-                const int t10 = (STRATA_DP4A(v10, u0, 0) << 3) - s61_0;
-                const int t11 = (STRATA_DP4A(v11, u1, 0) << 3) - s61_1;
-                tmp1[j] = fmaf(d1, fmaf(d8_1, (float) (t11 * sc11), d8_0 * (float) (t10 * sc10)), tmp1[j]);
+                tmp1[j] = fmaf(ds11, d8_1 * (float) STRATA_DP4A(w11, u1, 0),
+                               fmaf(ds10, d8_0 * (float) STRATA_DP4A(w10, u0, 0), tmp1[j]));
             }
             if constexpr (NCOLS >= 4) __builtin_amdgcn_sched_barrier(0);
         }
