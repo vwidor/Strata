@@ -59,27 +59,30 @@ __device__ __forceinline__ int get_int_b2(const void* x, const int& i32) {
 __device__ __forceinline__ int get_int_b4(const void* x, const int& i32) { return ((const int*) x)[i32]; }
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
 using g_u8_ptr = const uint8_t __attribute__((address_space(1)))*;
+__device__ __forceinline__ g_u8_ptr to_g_u8(const void* x) {
+    return reinterpret_cast<g_u8_ptr>(reinterpret_cast<uintptr_t>(x));
+}
 __device__ __forceinline__ int get_int_g(const void* x, int i32) {
     int v;
-    __builtin_memcpy(&v, reinterpret_cast<g_u8_ptr>(x) + (size_t) i32 * 4, 4);
+    __builtin_memcpy(&v, to_g_u8(x) + (size_t) i32 * 4, 4);
     return v;
 }
 __device__ __forceinline__ int2 get_int2_g(const void* x, int i32) {
     uint64_t v;
-    __builtin_memcpy(&v, reinterpret_cast<g_u8_ptr>(x) + (size_t) i32 * 4, 8);
+    __builtin_memcpy(&v, to_g_u8(x) + (size_t) i32 * 4, 8);
     return make_int2((int) (v & 0xffffffffu), (int) (v >> 32));
 }
 __device__ __forceinline__ uint8_t get_u8_g(const void* x, int idx) {
-    return reinterpret_cast<g_u8_ptr>(x)[idx];
+    return to_g_u8(x)[idx];
 }
 __device__ __forceinline__ uint16_t get_u16_g(const void* x, int idx) {
     uint16_t v;
-    __builtin_memcpy(&v, reinterpret_cast<g_u8_ptr>(x) + (size_t) idx * 2, 2);
+    __builtin_memcpy(&v, to_g_u8(x) + (size_t) idx * 2, 2);
     return v;
 }
 __device__ __forceinline__ float get_half_f32_g(const void* x) {
     uint16_t h;
-    __builtin_memcpy(&h, reinterpret_cast<g_u8_ptr>(x), 2);
+    __builtin_memcpy(&h, to_g_u8(x), 2);
     return __half2float(__ushort_as_half(h));
 }
 #else
