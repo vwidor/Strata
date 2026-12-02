@@ -68,7 +68,8 @@ All numbers measured on the dual-MI50 180 W rig with `temperature=0.0`, `enable_
 | **Kernel/Prefill/Batch/VRAM Tuning** (`gfx906` flags, `k8v4`, `split=25`, `groups=2`, `MTP_STAGE0`, `PIPED_MTP`) | `~500 tok/s` *(25–31k: `761–797`)* | `~33 tok/s` | `~44 tok/s` | `~65 pure` (`~22/slot`) | `~55 pure` (`~14/slot`) | `~134 s` |
 | **Serial DFlash2** (`pw=0`, `--spec 6 --draft-conf 0.35`, `/dev/shm` arena) | `493.4 tok/s` | `42.2 tok/s` | `49.2 tok/s` | `39.1 pure` (`13.0/slot`, `33.8 e2e`) | `46.5 pure` (`11.6/slot`, `41.0 e2e`) | `19–21 s` |
 | **Adaptive Split-Window Pipelined DFlash2** (`4f27c18`, `pw=2`, `split=26`, `--spec 8`, `half=4`) | `509.0 tok/s` | `39.6–42.1 tok/s` | `54.8–55.7 tok/s` | `33.0 e2e` *(undrafted)* | `45.2 e2e` *(undrafted)* | `21–22 s` |
-| **Pipelined DFlash2 Solo + Batch** (`c9d1824`, `STRATA_BATCH_DF2=1`, `STRATA_PIPED_MTP=3`) | **`509.0 tok/s`** *(25–31k: `761–797`)* | **`38.5–42.1 tok/s`** | **`60.8 tok/s`** | **Prose: `64.5 rows/s`** (`61.3 e2e` / `~75 pure`, `25/slot`) · **Code: `64.7 e2e`** (`~78–80 pure`, `26/slot`) | **Prose: `73.1 rows/s`** (`69.9 e2e` / `~85 pure`, `21/slot`) · **Code: `86.9 rows/s`** (`82.2 e2e` / **`~102 pure`**, `25.5/slot`) | **`21–22 s`** |
+| **Pipelined DFlash2 Solo + Batch** (`c9d1824`, `STRATA_BATCH_DF2=1`, `STRATA_PIPED_MTP=3`) | `509.0 tok/s` *(25–31k: `761–797`)* | `38.5–42.1 tok/s` | `60.8 tok/s` | Prose: `64.5 rows/s` (`61.3 e2e`, `25/slot`) · Code: `64.7 e2e` (`26/slot`) | Prose: `73.1 rows/s` (`69.9 e2e`, `21/slot`) · Code: `86.9 rows/s` (`82.2 e2e`, `25.5/slot`) | `21–22 s` |
+| **Current: Phase 6C + 7A (`0.1.72`, `gfx906` default-on, `split=25`, 100% resident)** | **`705` short / `1,155` med / `1,251` long tok/s** | **`73.2` pure / `69.5` e2e tok/s** *(256 ct)* | **`97.5` pure / `90.9` e2e tok/s** *(256 ct)* | — | **Code: `137.3` agg e2e tok/s (`34.3/slot`)** | **`19.5 s`** |
 
 ### Live Zero-Restart `STRATA_PIPELINE_SWITCH` A/B Sweep (`split=26`, `--spec 8`, `--draft-conf 0.35`)
 Measured on the same warmed expert cache without restarting:
@@ -120,7 +121,7 @@ Measured at `layer_split=26`, `--pcie-frac 0`:
 ## 7. Recommended Dual-MI50 Production Profile (Anonymized)
 
 Copy [the four-slot run config](mi50-four-slot.example.json) and replace the placeholder paths with your local
-gfx906 binaries and model files. Use the Phase 5 engine (`STRATA_PIPED_FAIR`) and the matching
+gfx906 binaries and model files. Use the current Phase 7A `gfx906` default-on engine (`STRATA_PIPED_FAIR`) and the matching
 [rocBLAS tuning table](../terminal/tools/hip/gfx906-rocblas-2.47.0.txt). Set `cwd` to the checkout's
 `terminal` directory so the engine can find `data/expert-profile.bin`.
 
@@ -132,18 +133,17 @@ STRATA_ADMIT_SHORT_FIRST=1024 STRATA_ADMIT_MAX_WAIT_S=20 \
 
 The example listens on loopback at port 11433. Check `/props` for four slots and image support.
 Four slots in two groups share a dynamic 262,144-cell VRAM KV pool (`1.20 GiB`/GPU) with a full 262,144-token context window, vLLM-style RAM eviction/swap (idle slots park to the `16 GiB` RAM `ConversationCache`, solo↔slot transfers move chunks zero-copy when VRAM is tight, and overflowing active slots preempt to RAM and resume seamlessly), and indexed DFlash2 head (`STRATA_DF2_HEAD=indexed`, `-213 MiB` GPU 1).
-Both MI50s are dedicated (`layer_split: 25`, 100% VRAM expert residency with dedicated `1.16 GiB` prompt buffers per GPU via `STRATA_SPLIT_OWN_RESERVE_MIB=1024`, `STRATA_PF_W16_RESERVE_MIB=2200,600` keeping `>700 MiB` free on GPU 0 even with elastic vision active, watchdog `900 s`), with Phase 6B parity-verified optimizations and fair chunked-prefill interleaving (`STRATA_PIPED_FAIR=1`) enabled. On Linux systemd hosts, run the service under a dedicated system account (`UID < 1000`, `nologin`) so `systemd-logind` `RemoveIPC=yes` cannot delete `/dev/shm` arena or vision files when interactive SSH sessions close (and `server.py` prefers systemd's `RUNTIME_DIRECTORY` over `/dev/shm` for per-request `.sve` files). If co-hosting a second workload on GPU 1, add `"--vram-reserve-later-mib", "12000"`, `"layer_split": "28"`, `"STRATA_SHARED_KV_CELLS": "131072"`, `"--max-context", "102400"`, and `"STRATA_SPLIT_OWN_BUFFERS": "0"`.
+Both MI50s are dedicated (`layer_split: 25`, 100% VRAM expert residency with dedicated `1.16 GiB` prompt buffers per GPU via `STRATA_SPLIT_OWN_RESERVE_MIB=1024`, `STRATA_PF_W16_RESERVE_MIB=2200,600` keeping `>700 MiB` free on GPU 0 even with elastic vision active, watchdog `900 s`), with Phase 6C/7A parity-verified `gfx906` optimizations (default-on dense MMVQ/LM head, `GR_SPLIT=6` + `QFUSE_HC`, Mode 12 routed MoE) and fair chunked-prefill interleaving (`STRATA_PIPED_FAIR=1`) enabled. On Linux systemd hosts, run the service under a dedicated system account (`UID < 1000`, `nologin`) so `systemd-logind` `RemoveIPC=yes` cannot delete `/dev/shm` arena or vision files when interactive SSH sessions close (and `server.py` prefers systemd's `RUNTIME_DIRECTORY` over `/dev/shm` for per-request `.sve` files). If co-hosting a second workload on GPU 1, add `"--vram-reserve-later-mib", "12000"`, `"layer_split": "28"`, `"STRATA_SHARED_KV_CELLS": "131072"`, `"--max-context", "102400"`, and `"STRATA_SPLIT_OWN_BUFFERS": "0"`.
 
 ---
 
-## 8. Prioritized Next Steps (Easiest / Highest-ROI First)
+## 8. Prioritized Next Steps (Post-Phase 7A, Highest-ROI First)
 
-1. **Support `penalty_last_n > 0` in `pl_pw >= 2` (`generate.cpp`):** Requests with repetition/presence penalties currently print `--pipeline-windows: a request with repetition penalties (penalty_last_n) decodes serially` and fall back to `pw=0`. Since Stage 1 (`V1(A)`) executes strictly in-order, updating its penalty history from `consumed` (~20 lines C++) unlocks pipelined DFlash2 for penalized requests too.
-2. **A/B safe HIP fusion flags individually (`0` compile):** Test `STRATA_BATCH_SLOT_RUNS=1` (fuses contiguous 4-row-per-slot QSA/indexer/attention launches in piped DFlash2 batch), `STRATA_FUSE_HITS=1`, and `STRATA_DF2_PRIO=1` one by one.
-3. **Port `native_mmvq_il` to HIP + tune `gfx906` tables (`native_mmvq.cu`):** Lift the `#if !defined(__HIPCC__)` guard, verify bitwise parity with `mmvq_il_parity --bench --emit-table` on MI50, and add `kIlRows_gfx906` / `kIlRows58_gfx906`. Targets **38.2% of all GPU compute (`24.46 ms/win`)**.
-4. **Native wave64 `gfx906` expert hit kernels (`iq_kernels.cu`, `strata_hip.h`):** Targets **24.2% of all GPU compute (`15.50 ms/win`, currently `126–175 GB/s`)** — eliminate 32-lane logical warp overhead in `Split<18/21/22>`, audit VGPR spills, and switch unsigned `strata_dp4a` to `__builtin_amdgcn_udot4`.
-5. **Dynamic split sizing & token-conditioned `B` block in Pipelined DFlash2:** Pick the `A`/`B` split dynamically from `pp[0..6]` instead of fixed `half=4` and test conditioning DFlash2's block on `B.tok[1..B.T-1]`.
-6. **Modern ROCm (6.3+ / 7.x) + Clang 20+ container rebuild for `gfx906`:** Upgrade past Debian Trixie ROCm 5.7 / Clang 17 / `rocBLAS 5.5` for better VGPR allocation and faster FP16 prefill GEMMs.
+1. **`gfx906` `v_dot4_i32_i8` Micro-GEMM for Dense MMVQ + LM Head (`T = 4..16`) & `STRATA_VERIFY_MAX_T=16` (`native_mmvq.cu`):** Dense MMVQ + LM Head still accounts for `~40–45%` of each decode step and hits a compute wall at `T=6..8` (LM Head `Q6_K` drops from `573 GB/s` at `T=1` to `169 GB/s` / `3.09 ms` at `T=8` — `~3.3 TOPS` out of `53.6 TOPS` `v_dot4_i32_i8`). Register-tiled `M×T` `sdot4` micro-GEMM + single-pass `T=9..16` unlocks much faster LM head/dense verify and single-pass 4-slot batch verification.
+2. **Post-7A Kernel Re-Profile + DFlash2 (`strata1` pack + Draft Core + Stage Re-Balance):** Re-check GPU 0 vs GPU 1 split balance (`layer_split=24` vs `25`) after Phase 7A, sweep `--draft-conf` for the higher-acceptance `strata1` `q4_0-selq4` pack (`+3.5 pp` code, `+2.7 pp` prose), and profile/optimize DFlash2 draft wall time (`dflash2.cu`).
+3. **Fused Shared Expert (`gate+up+SwiGLU+Q8_1`) + Router + MoE `T>=2` Compute Wall (`shared_expert.cu`, `native_bf16.cu`, `iq_kernels.cu`):** Fuse shared expert's 3-kernel `gate`+`up`+`SwiGLU+Q8_1` chain (141 launches/step) and overlap with routed MoE; optimize/fuse BF16 router GEMV (`native_bf16.cu`) + top-10; close the `T=4` bandwidth drop in Mode 12 MoE (`IQ3_S gu` `372→214 GB/s`, `IQ4_NL down` `500→273 GB/s`).
+4. **Prefill & Long-Context Scaling (`i8_expert.cuh`, `qsa_decode_attn.cu`):** Further optimize `i8w2_kernel` MoE prefill GEMMs and long-context (`>32k`) QSA `k8v4` decode bandwidth.
+5. **Modern ROCm (6.3+ / 7.x) + Clang 20+ toolchain evaluation for `gfx906`:** Evaluate newer LLVM register allocation and rocBLAS FP16 prefill GEMMs beyond Debian Trixie ROCm 5.7 / Clang 17.
 
 ---
 

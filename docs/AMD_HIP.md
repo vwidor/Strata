@@ -607,16 +607,15 @@ ninja -C build-906 strata
 
 **What differs from the CUDA build** (each A/B switch restores the CUDA layout, and was checked bitwise against it):
 
-| | gfx906 | Switch |
+| | gfx906 (this fork default) | Reference override |
 | --- | --- | --- |
-| Grouped native experts | Mode 7: signs as `dp4a(g ^ m, u) - dp4a(m, u)`, grids and activations in LDS. IQ formats only (K-quant / Q5_1 / Q8_0 experts take the CUDA layout). | `STRATA_EXP_MODE=2` |
-| MMVQ | One wavefront per row, 64-lane butterfly, no LDS | `STRATA_MMVQ_WAVE=0` |
+| Grouped native experts | Mode 12: Wave64 fused `gate+up+SwiGLU+Q8_1` (`native_gu_fused16_kernel`, exact `fmaf` `v_fmac_f32`) + branchless LDS `down` (`IQ3_S`/`IQ3_XXS`/`IQ2_S`/`Q5_K` + `IQ4_NL`/`Q2_0`) | `STRATA_EXP_MODE=7` *(or `=2`)* |
+| MMVQ & LM head | 4-wave K-tiled `SHARE_X` Wave64 `R=2` (`Q6_K`, `Q4_K`, `IQ4_XS`, `Q8_0`) with `global_load_dword` and zero-LDS `T=1` fast paths | `STRATA_WAVE_MMVQ_V2=0` *(or `STRATA_MMVQ_WAVE=0`)* |
 | Router top-10 | One wavefront, register argmax | none |
 | Verify-window routing | The window's tokens in one multi-column BF16 projection and one top-k | `STRATA_ROUTE_PER_TOKEN=1` |
-| Hyper-connection read | Norm loads in flight, 8 lanes per row for `up` | `STRATA_GR_FAST=0` |
-| `gr_down_multi`, opt-in | Split along K, about 3% per window; sums in another order | `STRATA_GR_SPLIT=1` |
+| Hyper-connection read | Folded 2-kernel Wave64 FP16 (`GR_SPLIT=6`) + atomic-free fused `Q8_1` epilogue (`STRATA_QFUSE_HC=1`) | `STRATA_GR_SPLIT=3` / `STRATA_QFUSE_HC=0` |
 | IQ4 table lookup | llama.cpp's `v_perm_b32` sequence | none |
-| QSA prompt attention | The FP32 kernel | none |
+| QSA prompt attention | FP32 kernel by default; Wave64 grouped `BQ=2` kernel via `STRATA_QSA_PA_GFX906=2` (`FUSE_EPILOGUE=0`) | `STRATA_QSA_PA_GFX906=0` |
 
 For two 32 GiB MI50s, the [Flash-Next profile generator](DUAL_MI50_FLASH_NEXT.md)
 includes an opt-in, three-slot IQ3_S configuration.
