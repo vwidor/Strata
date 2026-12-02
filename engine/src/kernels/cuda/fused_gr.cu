@@ -4635,7 +4635,11 @@ __global__ void __launch_bounds__(THREADS) gr_norm_split_f16_kernel(GrMulti m, u
 }
 
 template <int T, bool W_F16 = false>
+#if defined(STRATA_HIP_GFX906)
+__global__ void __launch_bounds__(GS_WAVES * 64, (T <= 6) ? 4 : 3) gr_down_f16_wave_kernel(GrMulti m, const uint32_t* __restrict__ xn_h_raw) {
+#else
 __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_f16_wave_kernel(GrMulti m, const uint32_t* __restrict__ xn_h_raw) {
+#endif
 #if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__)
     const strata_gr_f16x2* xn_h = reinterpret_cast<const strata_gr_f16x2*>(xn_h_raw);
     constexpr int R_PER_W = 2;
@@ -4771,7 +4775,11 @@ __global__ void gr_down_finish2_f16_kernel(GrMulti m, uint16_t* __restrict__ lo1
 }
 
 template <int T, bool W_F16 = false>
+#if defined(STRATA_HIP_GFX906)
+__global__ void __launch_bounds__(THREADS, (T <= 6) ? 4 : 3) gr_up_f16_wave_kernel(GrMulti m, const uint32_t* __restrict__ lo16_in_raw) {
+#else
 __global__ void __launch_bounds__(THREADS) gr_up_f16_wave_kernel(GrMulti m, const uint32_t* __restrict__ lo16_in_raw) {
+#endif
 #if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__)
     const strata_gr_f16x2* lo16_in = reinterpret_cast<const strata_gr_f16x2*>(lo16_in_raw);
     __shared__ __align__(16) strata_gr_f16x2 lo16[T][LR / 2];

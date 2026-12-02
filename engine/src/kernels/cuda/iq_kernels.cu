@@ -7202,7 +7202,11 @@ __global__ void __launch_bounds__(256) native_gu_fused2_kernel(const unsigned lo
 // global_load_dwordx2/dword weight loads with 2-wide software-pipelined Raw prefetch, v_perm_b32 sign decode, and
 // specialized cn=1..4 passes (0 v_cndmask). Bitwise equal (0 diffs) to Mode 0 / 7 / 11!
 template<int TG>
+#if defined(STRATA_HIP_GFX906)
+__global__ void __launch_bounds__(256, 4) native_gu_fused16_kernel(const unsigned long long* __restrict__ grp_ptr,
+#else
 __global__ void __launch_bounds__(256) native_gu_fused16_kernel(const unsigned long long* __restrict__ grp_ptr,
+#endif
                                                                 const int32_t* __restrict__ grp_start,
                                                                 const int32_t* __restrict__ n_groups,
                                                                 const int32_t* __restrict__ ent_tok,
@@ -7255,71 +7259,100 @@ __global__ void __launch_bounds__(256) native_gu_fused16_kernel(const unsigned l
             }
         }
         __syncthreads();
-        auto run_cn = [&](auto ntc_c) {
-            constexpr int NTC = decltype(ntc_c)::value;
+        if (cn == 1) {
+            // Specialized fast path for single-token expert groups (>85% of groups at 512 experts / top-10):
+            // 0 v_cndmask, 2 scalar accumulators, 2-wide software-pipelined Raw prefetch, <=64 VGPRs (4 waves/SIMD).
 #pragma unroll 1
-            for (int p = 0; p < 4; ++p) {   // 4 passes x 16 sub-warps = 64 rows (32 gate + 32 up), 1 row/sub-warp
+            for (int p = 0; p < 4; ++p) {
                 const int i0 = p * 16 + sub_id;
                 const uint8_t* w0 = wrow(i0);
-                float se[NTC], so[NTC];
-#pragma unroll
-                for (int j = 0; j < NTC; ++j) { se[j] = 0.0f; so[j] = 0.0f; }
+                float se0 = 0.0f, so0 = 0.0f;
                 if constexpr (TG == 13) {
 #pragma unroll 1
                     for (int k = sub_lane; k < total_k; k += 16) {
                         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
                         const typename D::W wv = D::load(w0, kbx, iqs, sgrid);
-                        const bool odd = (k & 16) != 0;
+                        const float dotv = D::apply_blk(wv, sx + kbx * 8, iqs);
+                        if ((k & 16) != 0) so0 += dotv; else se0 += dotv;
+                    }
+                } else if (sub_lane < total_k) {
+                    typename D::Raw raw_cur = D::load_raw(w0, sub_lane / F::ipb, F::step * (sub_lane % F::ipb));
+#pragma unroll 1
+                    for (int k = sub_lane; k < total_k; k += 16) {
+                        typename D::Raw raw_nxt;
+                        const int kn = k + 16;
+                        if (kn < total_k) raw_nxt = D::load_raw(w0, kn / F::ipb, F::step * (kn % F::ipb));
+                        const typename D::W wv = D::decode(raw_cur, sgrid);
+                        const int4 xa = sxq_lo[k];
+                        const int4 xb4 = sxq_hi[k];
+                        const int u[8] = {xa.x, xa.y, xa.z, xa.w, xb4.x, xb4.y, xb4.z, xb4.w};
+                        const float dotv = D::apply_u(wv, u, sxd[k]);
+                        if ((k & 16) != 0) so0 += dotv; else se0 += dotv;
+                        if (kn < total_k) raw_cur = raw_nxt;
+                    }
+                }
+                float a = __fadd_rn(se0, so0);
 #pragma unroll
-                        for (int j = 0; j < NTC; ++j) {
-                            const float dotv = D::apply_blk(wv, sx + (size_t) j * xb + kbx * 8, iqs);
-                            if (odd) so[j] += dotv; else se[j] += dotv;
-#if defined(__HIP_DEVICE_COMPILE__)
-                            if constexpr (NTC >= 2) __builtin_amdgcn_sched_barrier(0);
-#endif
+                for (int o = 8; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o, 16);
+                if (sub_lane == 0) res[0][i0] = a;
+            }
+        } else {
+#pragma unroll 1
+            for (int p = 0; p < 4; ++p) {
+                const int i0 = p * 16 + sub_id;
+                const uint8_t* w0 = wrow(i0);
+                float se[LDS_NT], so[LDS_NT];
+#pragma unroll
+                for (int j = 0; j < LDS_NT; ++j) { se[j] = 0.0f; so[j] = 0.0f; }
+                if constexpr (TG == 13) {
+#pragma unroll 1
+                    for (int k = sub_lane; k < total_k; k += 16) {
+                        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                        const typename D::W wv = D::load(w0, kbx, iqs, sgrid);
+                        if ((k & 16) != 0) {
+#pragma unroll 1
+                            for (int j = 0; j < cn; ++j) so[j] += D::apply_blk(wv, sx + (size_t) j * xb + kbx * 8, iqs);
+                        } else {
+#pragma unroll 1
+                            for (int j = 0; j < cn; ++j) se[j] += D::apply_blk(wv, sx + (size_t) j * xb + kbx * 8, iqs);
                         }
                     }
-                } else {
-                    if (sub_lane < total_k) {
-                        typename D::Raw raw_cur = D::load_raw(w0, sub_lane / F::ipb, F::step * (sub_lane % F::ipb));
+                } else if (sub_lane < total_k) {
+                    typename D::Raw raw_cur = D::load_raw(w0, sub_lane / F::ipb, F::step * (sub_lane % F::ipb));
 #pragma unroll 1
-                        for (int k = sub_lane; k < total_k; k += 16) {
-                            typename D::Raw raw_nxt;
-                            const int kn = k + 16;
-                            if (kn < total_k) {
-                                raw_nxt = D::load_raw(w0, kn / F::ipb, F::step * (kn % F::ipb));
-                            }
-                            const typename D::W wv = D::decode(raw_cur, sgrid);
-                            const bool odd = (k & 16) != 0;
-#pragma unroll
-                            for (int j = 0; j < NTC; ++j) {
+                    for (int k = sub_lane; k < total_k; k += 16) {
+                        typename D::Raw raw_nxt;
+                        const int kn = k + 16;
+                        if (kn < total_k) raw_nxt = D::load_raw(w0, kn / F::ipb, F::step * (kn % F::ipb));
+                        const typename D::W wv = D::decode(raw_cur, sgrid);
+                        if ((k & 16) != 0) {
+#pragma unroll 1
+                            for (int j = 0; j < cn; ++j) {
                                 const int4 xa = sxq_lo[j * xb + k];
                                 const int4 xb4 = sxq_hi[j * xb + k];
                                 const int u[8] = {xa.x, xa.y, xa.z, xa.w, xb4.x, xb4.y, xb4.z, xb4.w};
-                                const float dotv = D::apply_u(wv, u, sxd[j * xb + k]);
-                                if (odd) so[j] += dotv; else se[j] += dotv;
-#if defined(__HIP_DEVICE_COMPILE__)
-                                if constexpr (NTC >= 2) __builtin_amdgcn_sched_barrier(0);
-#endif
+                                so[j] += D::apply_u(wv, u, sxd[j * xb + k]);
                             }
-                            if (kn < total_k) raw_cur = raw_nxt;
+                        } else {
+#pragma unroll 1
+                            for (int j = 0; j < cn; ++j) {
+                                const int4 xa = sxq_lo[j * xb + k];
+                                const int4 xb4 = sxq_hi[j * xb + k];
+                                const int u[8] = {xa.x, xa.y, xa.z, xa.w, xb4.x, xb4.y, xb4.z, xb4.w};
+                                se[j] += D::apply_u(wv, u, sxd[j * xb + k]);
+                            }
                         }
+                        if (kn < total_k) raw_cur = raw_nxt;
                     }
                 }
-#pragma unroll
-                for (int j = 0; j < NTC; ++j) {
+#pragma unroll 1
+                for (int j = 0; j < cn; ++j) {
                     float a = __fadd_rn(se[j], so[j]);
 #pragma unroll
                     for (int o = 8; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o, 16);
                     if (sub_lane == 0) res[j][i0] = a;
                 }
             }
-        };
-        switch (cn) {
-            case 1: run_cn(std::integral_constant<int, 1>{}); break;
-            case 2: run_cn(std::integral_constant<int, 2>{}); break;
-            case 3: run_cn(std::integral_constant<int, 3>{}); break;
-            default: run_cn(std::integral_constant<int, 4>{}); break;
         }
         __syncthreads();
         if (warp < cn) {
@@ -7605,7 +7638,11 @@ __global__ void __launch_bounds__(256) native_gu_fused16_nib_kernel(const unsign
 // IQ4_NL (20) down, n_ff=640 (total_k=40): 8-lane sub-warps (40/8 = 5 exact iters, 0% idle lanes),
 // addrspace(1) global_load_dwordx2 + all-5-step Raw HBM2 prefetch (5x MLP, compile-time k_off, 0 flat_load),
 // SoA int4 LDS + specialized cn=1..4 passes (0 v_cndmask) + <=64 VGPRs (4 waves/SIMD, 0B spill) + exact Mode 7/11 FP32 tree.
+#if defined(STRATA_HIP_GFX906)
+__global__ void __launch_bounds__(256, 4) native_down_lds8_iq4nl_kernel(const unsigned long long* __restrict__ grp_ptr,
+#else
 __global__ void __launch_bounds__(256) native_down_lds8_iq4nl_kernel(const unsigned long long* __restrict__ grp_ptr,
+#endif
                                                                      const int32_t* __restrict__ grp_start,
                                                                      const int32_t* __restrict__ n_groups,
                                                                      const int32_t* __restrict__ ent_dst,
@@ -7620,6 +7657,7 @@ __global__ void __launch_bounds__(256) native_down_lds8_iq4nl_kernel(const unsig
     const uint8_t* blob = (const uint8_t*) grp_ptr[g];
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const int nrow = (int) L.n_embd;
+    constexpr int k_off[5] = { 0, 32, 16, 8, 24 };
     for (int c0 = e0; c0 < e1; c0 += LDS_DOWN_NT) {
         const int cn = min(LDS_DOWN_NT, e1 - c0);
         __syncthreads();
@@ -7633,56 +7671,63 @@ __global__ void __launch_bounds__(256) native_down_lds8_iq4nl_kernel(const unsig
             if ((k & 1) == 0) sxd[j][kbx] = __low2float(xk->ds);
         }
         __syncthreads();
-        auto run_cn = [&](auto ntc_c) {
-            constexpr int NTC = decltype(ntc_c)::value;
-            constexpr int k_off[5] = { 0, 32, 16, 8, 24 };
 #pragma unroll 1
-            for (int p = 0; p < 2; ++p) {   // 2 passes x 32 sub-warps = 64 rows per block (LDS_RB)
-                const int r0 = blockIdx.x * LDS_RB + p * 32 + sub_id;
-                if (r0 >= nrow) break;
-                const uint8_t* w0 = blob + L.down_off + (size_t) r0 * L.d_row;
-                // Issue all 5 raw IQ4_NL loads upfront (5x HBM2 MLP, 15 VGPRs, global_load_dwordx2 + ushort!).
-                typename S::Raw raw[5];
+        for (int p = 0; p < 2; ++p) {   // 2 passes x 32 sub-warps = 64 rows per block (LDS_RB)
+            const int r0 = blockIdx.x * LDS_RB + p * 32 + sub_id;
+            if (r0 >= nrow) break;
+            const uint8_t* w0 = blob + L.down_off + (size_t) r0 * L.d_row;
+            // Issue all 5 raw IQ4_NL loads upfront (5x HBM2 MLP, 15 VGPRs, global_load_dwordx2 + ushort!).
+            typename S::Raw raw[5];
+#pragma unroll
+            for (int st = 0; st < 5; ++st) {
+                const int k = sub_lane + k_off[st];
+                raw[st] = S::load_raw(w0, k >> 1, 2 * (k & 1));
+            }
+            if (cn == 1) {
+                float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll
                 for (int st = 0; st < 5; ++st) {
                     const int k = sub_lane + k_off[st];
-                    raw[st] = S::load_raw(w0, k >> 1, 2 * (k & 1));
+                    const typename S::W wv = S::decode(raw[st]);
+                    const int4 x = sxq[0][k];
+                    const float v = S::apply_u(wv, make_int2(x.x, x.y), make_int2(x.z, x.w), sxd[0][k >> 1]);
+                    if (st < 2) s0 += v;
+                    else if (st == 2) s0 = __fadd_rn(s0, v);
+                    else s1 = __fadd_rn(s1, v);
+#if defined(__HIP_DEVICE_COMPILE__)
+                    __builtin_amdgcn_sched_barrier(0);
+#endif
                 }
-                float s0[NTC], s1[NTC];
+                float a = __fadd_rn(s0, s1);
 #pragma unroll
-                for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
-                // Exact 32-lane Mode 7/11 FP32 tree: ((k + (k+32)) + (k+16)) + ((k+8) + (k+24)), then 8-lane XOR 4,2,1.
+                for (int o = 4; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o, 8);
+                if (sub_lane == 0) out[(size_t) ent_dst[c0] * L.n_embd + r0] = a;
+            } else {
+                float s0[LDS_DOWN_NT], s1[LDS_DOWN_NT];
+#pragma unroll
+                for (int j = 0; j < LDS_DOWN_NT; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
 #pragma unroll
                 for (int st = 0; st < 5; ++st) {
                     const int k = sub_lane + k_off[st];
                     const int kbx = k >> 1;
                     const typename S::W wv = S::decode(raw[st]);
-#pragma unroll
-                    for (int j = 0; j < NTC; ++j) {
+#pragma unroll 1
+                    for (int j = 0; j < cn; ++j) {
                         const int4 x = sxq[j][k];
                         const float v = S::apply_u(wv, make_int2(x.x, x.y), make_int2(x.z, x.w), sxd[j][kbx]);
                         if (st < 2) s0[j] += v;
                         else if (st == 2) s0[j] = __fadd_rn(s0[j], v);
                         else s1[j] = __fadd_rn(s1[j], v);
                     }
-#if defined(__HIP_DEVICE_COMPILE__)
-                    __builtin_amdgcn_sched_barrier(0);
-#endif
                 }
-#pragma unroll
-                for (int j = 0; j < NTC; ++j) {
+#pragma unroll 1
+                for (int j = 0; j < cn; ++j) {
                     float a = __fadd_rn(s0[j], s1[j]);
 #pragma unroll
                     for (int o = 4; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o, 8);
                     if (sub_lane == 0) out[(size_t) ent_dst[c0 + j] * L.n_embd + r0] = a;
                 }
             }
-        };
-        switch (cn) {
-            case 1: run_cn(std::integral_constant<int, 1>{}); break;
-            case 2: run_cn(std::integral_constant<int, 2>{}); break;
-            case 3: run_cn(std::integral_constant<int, 3>{}); break;
-            default: run_cn(std::integral_constant<int, 4>{}); break;
         }
     }
 }

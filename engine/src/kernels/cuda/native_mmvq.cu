@@ -3044,7 +3044,11 @@ __global__ void native_mmvq_wave_tiled_kernel(const typename F::Block* __restric
 constexpr int wave_log2_pow2(int v) { return v == 16 ? 4 : (v == 32 ? 5 : (v == 64 ? 6 : 0)); }
 
 template<typename F, int NCOLS, int R, bool INDEXED = false>
+#if defined(STRATA_HIP_GFX906)
+__launch_bounds__(256, (R <= 2 && (NCOLS <= 6 || std::is_same_v<F, Q6KTraits> || std::is_same_v<F, SmallTraits<Q80Block, 8>>)) ? 4 : (R <= 2 ? 3 : 2))
+#else
 __launch_bounds__(256)
+#endif
 __global__ void native_mmvq_wave_ktiled_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
                                                float* __restrict__ y, int n_in, int n_out,
                                                const int32_t* __restrict__ row_idx = nullptr) {
@@ -3695,7 +3699,11 @@ std::unordered_map<const void*, Q8Packed>& q8_packed_registry() {
 // gfx906 default wave64 K-tiled int2 SoA Q8_0 packed MMVQ kernel:
 // Zero-div unrolled staging + preloaded wv[R] + outer-j SHARE_X + software-pipelined LDS reads -> 0 bitwise diffs.
 template<int NCOLS, int R>
+#if defined(STRATA_HIP_GFX906)
+__launch_bounds__(256, (R <= 2 && NCOLS <= 8) ? 4 : (NCOLS <= 4 ? 4 : 2))
+#else
 __launch_bounds__(256)
+#endif
 __global__ void native_q8_0_packed_wave_kernel(const int8_t* __restrict__ qs, const half* __restrict__ dpl,
                                                const Q81Block* __restrict__ x, float* __restrict__ y,
                                                int n_in, int n_out) {
@@ -4188,7 +4196,11 @@ __global__ void native_q6_k_packed_pair_nol_wave_kernel(const int* __restrict__ 
 // Zero-div unrolled staging + bit-swizzled 0-conflict LDS + preloaded wv[R] + outer-j SHARE_X + pipelined xv_nxt.
 // BITPLANE=true reads the lossless in-place [Stage1Pair (292 B)][r2] layout, 0 bitwise diffs vs native_mmvq_wave_kernel<Q6KTraits>.
 template<int NCOLS, int R, bool INDEXED = false, bool BITPLANE = false>
+#if defined(STRATA_HIP_GFX906)
+__launch_bounds__(256, (R <= 2 && NCOLS <= 8) ? 4 : 2)
+#else
 __launch_bounds__(256)
+#endif
 __global__ void native_q6_k_packed_wave_kernel(const int* __restrict__ ql, const int* __restrict__ qh,
                                                const int8_t* __restrict__ sc, const half* __restrict__ dpl,
                                                const Q81Block* __restrict__ x, float* __restrict__ y,
