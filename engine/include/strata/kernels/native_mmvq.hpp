@@ -134,14 +134,26 @@ void native_q8_0_sm60_release(const void* weights);
 /// STRATA_Q6_PACKED=1 (opt-in): a packed copy of a Q6_K matrix (the output heads) - the same bytes as ql / qh /
 /// scales / d planes - that native_q6_k_mmvq calls on `weights` read instead (bitwise equal outputs). The copy is
 /// owned here: native_q6_k_pack builds it from the device matrix (false: not eligible or failed; nothing changes),
-/// native_q6_k_unpack frees it. STRATA_Q6_PACKED=2 packs in-place (0 B extra VRAM when plane alignment matches).
+/// native_q6_k_unpack frees it. STRATA_Q6_PACKED=2 packs in-place (0 B extra VRAM). STRATA_Q6_PACKED=3 or
+/// STRATA_Q6_DENSE_PACKED=1 also packs eligible dense Q6_K matrices (attn_qkv, attn_k, attn_v) in-place (+0 B VRAM,
+/// with dequant_bf16/f16 reading the planar layout directly for prefill).
 /// STRATA_Q6P_SELFTEST=1 checks it bitwise and times it at load.
 bool native_q6_k_packed_enabled();
 bool native_q6_k_packed_inplace();
+bool native_q6_k_dense_packed_enabled();
+bool native_q6_k_packed_eligible(int n_in, int n_out);
+void native_q6_k_pack_host(const void* gguf_blocks, void* out, int n_in, int n_out);
+void native_q6_k_packed_register(const void* gguf_weights, const void* packed, int n_in, int n_out,
+                                 bool bitplane = false);
+void native_q6_k_packed_unregister(const void* gguf_weights);
+bool native_q6_k_packed_lookup(const void* gguf_weights, const void** ql, const void** qh,
+                               const int8_t** sc, const void** d_half, int* n_in, int* n_out,
+                               bool* is_bitplane = nullptr);
 bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what);
 bool native_q6_k_pack_inplace(void* weights, int n_in, int n_out, const char* what);
 bool native_q6_k_gather_rows(const void* weights, const int32_t* row_idx, int64_t n_rows, void* out_gguf, void* stream);
 void native_q6_k_unpack(const void* weights);
+void native_q6_k_set_pack_rows(int rows);
 
 void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream);

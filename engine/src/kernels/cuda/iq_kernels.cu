@@ -57,6 +57,41 @@ __device__ __forceinline__ int get_int_b2(const void* x, const int& i32) {
     return x32;
 }
 __device__ __forceinline__ int get_int_b4(const void* x, const int& i32) { return ((const int*) x)[i32]; }
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+using g_u8_ptr = const uint8_t __attribute__((address_space(1)))*;
+__device__ __forceinline__ g_u8_ptr to_g_u8(const void* x) {
+    return reinterpret_cast<g_u8_ptr>(reinterpret_cast<uintptr_t>(x));
+}
+__device__ __forceinline__ int get_int_g(const void* x, int i32) {
+    int v;
+    __builtin_memcpy(&v, to_g_u8(x) + (size_t) i32 * 4, 4);
+    return v;
+}
+__device__ __forceinline__ int2 get_int2_g(const void* x, int i32) {
+    uint64_t v;
+    __builtin_memcpy(&v, to_g_u8(x) + (size_t) i32 * 4, 8);
+    return make_int2((int) (v & 0xffffffffu), (int) (v >> 32));
+}
+__device__ __forceinline__ uint8_t get_u8_g(const void* x, int idx) {
+    return to_g_u8(x)[idx];
+}
+__device__ __forceinline__ uint16_t get_u16_g(const void* x, int idx) {
+    uint16_t v;
+    __builtin_memcpy(&v, to_g_u8(x) + (size_t) idx * 2, 2);
+    return v;
+}
+__device__ __forceinline__ float get_half_f32_g(const void* x) {
+    uint16_t h;
+    __builtin_memcpy(&h, to_g_u8(x), 2);
+    return __half2float(__ushort_as_half(h));
+}
+#else
+__device__ __forceinline__ int get_int_g(const void* x, int i32) { return get_int_b2(x, i32); }
+__device__ __forceinline__ int2 get_int2_g(const void* x, int i32) { return make_int2(get_int_b2(x, i32), get_int_b2(x, i32 + 1)); }
+__device__ __forceinline__ uint8_t get_u8_g(const void* x, int idx) { return static_cast<const uint8_t*>(x)[idx]; }
+__device__ __forceinline__ uint16_t get_u16_g(const void* x, int idx) { return static_cast<const uint16_t*>(x)[idx]; }
+__device__ __forceinline__ float get_half_f32_g(const void* x) { return __half2float(*static_cast<const __half*>(x)); }
+#endif
 __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     const uint32_t p = __popc(v) & 1;
     const uint32_t s = v ^ p << 7;
@@ -1277,15 +1312,22 @@ template<> struct Split<29> {   // IQ1_M
 };
 template<> inline constexpr bool kSplit<20> = true;
 template<> struct Split<20> {   // IQ4_NL
+    struct Raw { int2 q; float dw; };
     struct W { int2 v[2]; float dw; };
+    __device__ static __forceinline__ Raw load_raw(const void* __restrict__ vbq, int kbx, int iqs) {
+        const block_iq4_nl* bq4 = (const block_iq4_nl*) vbq + kbx;
+        return Raw{get_int2_g(bq4->qs, iqs), get_half_f32_g(&bq4->d)};
+    }
+    __device__ static __forceinline__ W decode(const Raw& raw) {
+        W r;
+        r.v[0] = get_int_from_table_16(raw.q.x, kvalues_iq4nl);
+        r.v[1] = get_int_from_table_16(raw.q.y, kvalues_iq4nl);
+        r.dw = raw.dw;
+        return r;
+    }
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
-        const block_iq4_nl* bq4 = (const block_iq4_nl*) vbq + kbx;
-        W r;
-#pragma unroll
-        for (int l = 0; l < 2; ++l) r.v[l] = get_int_from_table_16(get_int_b2(bq4->qs, iqs + l), kvalues_iq4nl);
-        r.dw = __half2float(bq4->d);
-        return r;
+        return decode(load_raw(vbq, kbx, iqs));
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
         const int* q8 = (const int*) bq8_1->qs + iqs;
@@ -5909,7 +5951,7 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
 #define STRATA_EXP_LAYOUTS 0
 #endif
 #if defined(STRATA_HIP_GFX906)
-constexpr int kExpModeDefault = 7;
+constexpr int kExpModeDefault = 12;
 constexpr int kExpFallback = 2;   // modes 5-8 on a format without an LDS kernel: R2
 constexpr bool kExpLds16 = false; // IQ2_XXS gate/up: R2 as measured on gfx906
 #else
@@ -6776,32 +6818,80 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
 // lookups and weight loads while sharing each token's Q8_1 words across both rows.
 __device__ __forceinline__ int apply_nib_sign(int g, uint32_t n) {
     const uint32_t b = __umul24(n & 0xFu, 0x204081u) & 0x01010101u;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+    // Single full-rate 4-cycle v_perm_b32 (replaces quarter-rate 16-cycle v_mul_lo_u32(b, 255) on gfx906).
+    const uint32_t m = __builtin_amdgcn_perm(0u, 0x0000FF00u, b);
+#else
     const uint32_t m = (b << 8) - b;
+#endif
     return (int) (((uint32_t) g ^ m) + b);
 }
 
 template<int TY> struct DotG2;
 template<> struct DotG2<22> {
+    struct Raw { int qs; int signs; uint32_t meta; };
     struct W { int g[8]; int ls0, ls1; float dw; };
-    __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint64_t* __restrict__ grid) {
+    __device__ static __forceinline__ Raw load_raw(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_iq2_s* bq2 = (const block_iq2_s*) vbq + kbx;
-        const int qs_packed = get_int_b2(bq2->qs, iqs / 2);
-        const uint8_t* qs = (const uint8_t*) &qs_packed;
-        const int qh = bq2->qh[iqs / 2];
-        const int signs_packed_32 = get_int_b2(bq2->qs, QK_K / 32 + iqs / 2);
-        const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
+        const uint32_t meta = (uint32_t) get_u8_g(bq2->qh, iqs / 2)
+                            | ((uint32_t) get_u8_g(bq2->scales, iqs / 2) << 8)
+                            | ((uint32_t) get_u16_g(&bq2->d, 0) << 16);
+        return Raw{get_int_g(bq2->qs, iqs / 2), get_int_g(bq2->qs, QK_K / 32 + iqs / 2), meta};
+    }
+    __device__ static __forceinline__ W decode(const Raw& raw, const uint64_t* __restrict__ grid) {
+        const uint32_t qs32 = (uint32_t) raw.qs, sg32 = (uint32_t) raw.signs;
+        const int qh = (int) (raw.meta & 0xFFu);
+        const int sc = (int) ((raw.meta >> 8) & 0xFFu);
         W r;
-        r.ls0 = bq2->scales[iqs / 2] & 0x0F;
-        r.ls1 = bq2->scales[iqs / 2] >> 4;
+        r.ls0 = sc & 0x0F;
+        r.ls1 = sc >> 4;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const int* grid_pos = (const int*) (grid + (qs[l0 / 2] | ((qh << (8 - l0)) & 0x300)));
-            const uint32_t sg = signs_packed_8[l0 / 2];
+            const uint32_t q_byte = (qs32 >> (4 * l0)) & 0xFFu;
+            const int* grid_pos = (const int*) (grid + (q_byte | ((qh << (8 - l0)) & 0x300)));
+            const uint32_t sg = (sg32 >> (4 * l0)) & 0xFFu;
             r.g[l0 + 0] = apply_nib_sign(grid_pos[0], sg);
             r.g[l0 + 1] = apply_nib_sign(grid_pos[1], sg >> 4);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+            asm volatile("" : "+v"(r.g[l0 + 1]) :: "memory");
+#endif
         }
-        r.dw = __half2float(bq2->d);
+        r.dw = __half2float(__ushort_as_half((uint16_t) (raw.meta >> 16)));
         return r;
+    }
+    __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint64_t* __restrict__ grid) {
+        return decode(load_raw(vbq, kbx, iqs), grid);
+    }
+    __device__ static __forceinline__ float2 apply_raw_ds(const Raw& raw, const uint64_t* __restrict__ grid, const int (&u)[8], float d8) {
+        const uint32_t qs32 = (uint32_t) raw.qs, sg32 = (uint32_t) raw.signs;
+        const int qh = (int) (raw.meta & 0xFFu);
+        const int sc = (int) ((raw.meta >> 8) & 0xFFu);
+        int sumi0 = 0, sumi1 = 0;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const uint32_t q_byte = (qs32 >> (4 * l0)) & 0xFFu;
+            const int* grid_pos = (const int*) (grid + (q_byte | ((qh << (8 - l0)) & 0x300)));
+            const uint32_t sg = (sg32 >> (4 * l0)) & 0xFFu;
+            const int g0 = apply_nib_sign(grid_pos[0], sg);
+            const int g1 = apply_nib_sign(grid_pos[1], sg >> 4);
+            if (l0 < 4) {
+                sumi0 = ggml_cuda_dp4a(g0, u[l0 + 0], sumi0);
+                sumi0 = ggml_cuda_dp4a(g1, u[l0 + 1], sumi0);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+                asm volatile("" : "+v"(sumi0) :: "memory");
+#endif
+            } else {
+                sumi1 = ggml_cuda_dp4a(g0, u[l0 + 0], sumi1);
+                sumi1 = ggml_cuda_dp4a(g1, u[l0 + 1], sumi1);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+                asm volatile("" : "+v"(sumi1) :: "memory");
+#endif
+            }
+        }
+        const int ls0 = sc & 0x0F, ls1 = sc >> 4;
+        const int sumi = (__mul24(sumi0, ls0) + __mul24(sumi1, ls1) + (sumi0 + sumi1) / 2) / 4;
+        const float d = __half2float(__ushort_as_half((uint16_t) (raw.meta >> 16))) * d8;
+        return make_float2(d, (float) sumi);
     }
     __device__ static __forceinline__ float apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi0 = 0, sumi1 = 0;
@@ -6815,24 +6905,55 @@ template<> struct DotG2<22> {
     }
 };
 template<> struct DotG2<18> {
+    struct Raw { int2 q3; uint32_t aux32; float dw; };
     struct W { int g[8]; int ls; float dw; };
-    __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ grid) {
+    __device__ static __forceinline__ Raw load_raw(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_iq3_xxs* bq3 = (const block_iq3_xxs*) vbq + kbx;
-        const int2 q3_packed = make_int2(get_int_b2(bq3->qs, iqs), get_int_b2(bq3->qs, iqs + 1));
-        const uint8_t* q3 = (const uint8_t*) &q3_packed;
-        const uint32_t aux32 = get_int_b2(bq3->qs, QK_K / 16 + iqs / 2);
+        return Raw{get_int2_g(bq3->qs, iqs), (uint32_t) get_int_g(bq3->qs, QK_K / 16 + iqs / 2), get_half_f32_g(&bq3->d)};
+    }
+    __device__ static __forceinline__ W decode(const Raw& raw, const uint32_t* __restrict__ grid) {
+        const uint32_t q0 = (uint32_t) raw.q3.x, q1 = (uint32_t) raw.q3.y;
+        const uint32_t aux32 = raw.aux32;
         W r;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const int2 grid_pos = make_int2(grid[q3[l0 + 0]], grid[q3[l0 + 1]]);
+            const uint32_t qw = (l0 < 4) ? q0 : q1;
+            const int sh = 8 * (l0 & 3);
+            const int2 grid_pos = make_int2(grid[(qw >> sh) & 0xFFu], grid[(qw >> (sh + 8)) & 0xFFu]);
             const uint32_t v = (aux32 >> (7 * l0 / 2)) & 0x7Fu;
             const uint32_t sg = v | ((__popc(v) & 1u) << 7);
             r.g[l0 + 0] = apply_nib_sign(grid_pos.x, sg);
             r.g[l0 + 1] = apply_nib_sign(grid_pos.y, sg >> 4);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+            asm volatile("" : "+v"(r.g[l0 + 1]) :: "memory");
+#endif
         }
         r.ls = aux32 >> 28;
-        r.dw = __half2float(bq3->d);
+        r.dw = raw.dw;
         return r;
+    }
+    __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ grid) {
+        return decode(load_raw(vbq, kbx, iqs), grid);
+    }
+    __device__ static __forceinline__ float2 apply_raw_ds(const Raw& raw, const uint32_t* __restrict__ grid, const int (&u)[8], float d8) {
+        const uint32_t q0 = (uint32_t) raw.q3.x, q1 = (uint32_t) raw.q3.y, aux32 = raw.aux32;
+        int sumi = 0;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const uint32_t qw = (l0 < 4) ? q0 : q1;
+            const int sh = 8 * (l0 & 3);
+            const int2 grid_pos = make_int2(grid[(qw >> sh) & 0xFFu], grid[(qw >> (sh + 8)) & 0xFFu]);
+            const uint32_t v = (aux32 >> (7 * l0 / 2)) & 0x7Fu;
+            const uint32_t sg = v | ((__popc(v) & 1u) << 7);
+            sumi = ggml_cuda_dp4a(apply_nib_sign(grid_pos.x, sg), u[l0 + 0], sumi);
+            sumi = ggml_cuda_dp4a(apply_nib_sign(grid_pos.y, sg >> 4), u[l0 + 1], sumi);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+            asm volatile("" : "+v"(sumi) :: "memory");
+#endif
+        }
+        sumi = (__mul24((int) (aux32 >> 28), sumi) + sumi / 2) / 2;
+        const float d = raw.dw * d8;
+        return make_float2(d, (float) sumi);
     }
     __device__ static __forceinline__ float apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi = 0;
@@ -6844,26 +6965,61 @@ template<> struct DotG2<18> {
     }
 };
 template<> struct DotG2<21> {
+    struct Raw { int2 qs; int signs; uint32_t meta; };
     struct W { int g[8]; int ls; float dw; };
-    __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ grid) {
+    __device__ static __forceinline__ Raw load_raw(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_iq3_s* bq3 = (const block_iq3_s*) vbq + kbx;
-        const int2 qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
-        const uint8_t* qs = (const uint8_t*) &qs_packed;
-        const int qh = bq3->qh[iqs / 2];
-        const int signs_packed_32 = get_int_b2(bq3->signs, iqs / 2);
-        const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
+        const uint32_t ls = (uint32_t) (1 + 2 * ((get_u8_g(bq3->scales, iqs / 4) >> ((iqs << 1) & 0x04)) & 0x0F));
+        const uint32_t meta = (uint32_t) get_u8_g(bq3->qh, iqs / 2)
+                            | (ls << 8)
+                            | ((uint32_t) get_u16_g(&bq3->d, 0) << 16);
+        return Raw{get_int2_g(bq3->qs, iqs), get_int_g(bq3->signs, iqs / 2), meta};
+    }
+    __device__ static __forceinline__ W decode(const Raw& raw, const uint32_t* __restrict__ grid) {
+        const uint32_t q0 = (uint32_t) raw.qs.x, q1 = (uint32_t) raw.qs.y;
+        const uint32_t sg32 = (uint32_t) raw.signs;
+        const int qh = (int) (raw.meta & 0xFFu);
         W r;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const int2 grid_pos = make_int2(grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
-                                            grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
-            const uint32_t sg = signs_packed_8[l0 / 2];
+            const uint32_t qw = (l0 < 4) ? q0 : q1;
+            const int sh = 8 * (l0 & 3);
+            const int2 grid_pos = make_int2(grid[((qw >> sh) & 0xFFu) | ((qh << (8 - l0)) & 0x100)],
+                                            grid[((qw >> (sh + 8)) & 0xFFu) | ((qh << (7 - l0)) & 0x100)]);
+            const uint32_t sg = (sg32 >> (4 * l0)) & 0xFFu;
             r.g[l0 + 0] = apply_nib_sign(grid_pos.x, sg);
             r.g[l0 + 1] = apply_nib_sign(grid_pos.y, sg >> 4);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+            asm volatile("" : "+v"(r.g[l0 + 1]) :: "memory");
+#endif
         }
-        r.ls = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
-        r.dw = __half2float(bq3->d);
+        r.ls = (int) ((raw.meta >> 8) & 0xFFu);
+        r.dw = __half2float(__ushort_as_half((uint16_t) (raw.meta >> 16)));
         return r;
+    }
+    __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ grid) {
+        return decode(load_raw(vbq, kbx, iqs), grid);
+    }
+    __device__ static __forceinline__ float2 apply_raw_ds(const Raw& raw, const uint32_t* __restrict__ grid, const int (&u)[8], float d8) {
+        const uint32_t q0 = (uint32_t) raw.qs.x, q1 = (uint32_t) raw.qs.y, sg32 = (uint32_t) raw.signs;
+        const int qh = (int) (raw.meta & 0xFFu);
+        int sumi = 0;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const uint32_t qw = (l0 < 4) ? q0 : q1;
+            const int sh = 8 * (l0 & 3);
+            const int2 grid_pos = make_int2(grid[((qw >> sh) & 0xFFu) | ((qh << (8 - l0)) & 0x100)],
+                                            grid[((qw >> (sh + 8)) & 0xFFu) | ((qh << (7 - l0)) & 0x100)]);
+            const uint32_t sg = (sg32 >> (4 * l0)) & 0xFFu;
+            sumi = ggml_cuda_dp4a(apply_nib_sign(grid_pos.x, sg), u[l0 + 0], sumi);
+            sumi = ggml_cuda_dp4a(apply_nib_sign(grid_pos.y, sg >> 4), u[l0 + 1], sumi);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+            asm volatile("" : "+v"(sumi) :: "memory");
+#endif
+        }
+        sumi = __mul24(sumi, (int) ((raw.meta >> 8) & 0xFFu));
+        const float d = __half2float(__ushort_as_half((uint16_t) (raw.meta >> 16))) * d8;
+        return make_float2(d, (float) sumi);
     }
     __device__ static __forceinline__ float apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi = 0;
@@ -6875,24 +7031,48 @@ template<> struct DotG2<21> {
     }
 };
 template<> struct DotG2<16> {
+    struct Raw { int2 qa; float dw; };
     struct W { int g[8]; int ls; float dw; };
-    __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint64_t* __restrict__ grid) {
+    __device__ static __forceinline__ Raw load_raw(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_iq2_xxs* bq2 = (const block_iq2_xxs*) vbq + kbx;
-        const int q2 = get_int_b2(bq2->qs, iqs);
-        const uint8_t* aux8 = (const uint8_t*) &q2;
-        const uint32_t aux32 = get_int_b2(bq2->qs, iqs + 1);
+        return Raw{get_int2_g(bq2->qs, iqs), get_half_f32_g(&bq2->d)};
+    }
+    __device__ static __forceinline__ W decode(const Raw& raw, const uint64_t* __restrict__ grid) {
+        const uint32_t q2 = (uint32_t) raw.qa.x;
+        const uint32_t aux32 = (uint32_t) raw.qa.y;
         W r;
 #pragma unroll
         for (int k0 = 0; k0 < 8; k0 += 2) {
-            const uint2 grid_pos = *(const uint2*) (grid + aux8[k0 / 2]);
+            const uint2 grid_pos = *(const uint2*) (grid + ((q2 >> (4 * k0)) & 0xFFu));
             const uint32_t v = (aux32 >> (7 * k0 / 2)) & 0x7Fu;
             const uint32_t sg = v | ((__popc(v) & 1u) << 7);
             r.g[k0 + 0] = apply_nib_sign((int) grid_pos.x, sg);
             r.g[k0 + 1] = apply_nib_sign((int) grid_pos.y, sg >> 4);
         }
         r.ls = (int) (aux32 >> 27 | 1u);
-        r.dw = __half2float(bq2->d);
+        r.dw = raw.dw;
         return r;
+    }
+    __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint64_t* __restrict__ grid) {
+        return decode(load_raw(vbq, kbx, iqs), grid);
+    }
+    __device__ static __forceinline__ float2 apply_raw_ds(const Raw& raw, const uint64_t* __restrict__ grid, const int (&u)[8], float d8) {
+        const uint32_t q2 = (uint32_t) raw.qa.x, aux32 = (uint32_t) raw.qa.y;
+        int sumi = 0;
+#pragma unroll
+        for (int k0 = 0; k0 < 8; k0 += 2) {
+            const uint2 grid_pos = *(const uint2*) (grid + ((q2 >> (4 * k0)) & 0xFFu));
+            const uint32_t v = (aux32 >> (7 * k0 / 2)) & 0x7Fu;
+            const uint32_t sg = v | ((__popc(v) & 1u) << 7);
+            sumi = ggml_cuda_dp4a(apply_nib_sign((int) grid_pos.x, sg), u[k0 + 0], sumi);
+            sumi = ggml_cuda_dp4a(apply_nib_sign((int) grid_pos.y, sg >> 4), u[k0 + 1], sumi);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+            asm volatile("" : "+v"(sumi) :: "memory");
+#endif
+        }
+        sumi = __mul24(sumi, (int) (aux32 >> 27 | 1u)) / 8;
+        const float d = raw.dw * d8;
+        return make_float2(d, (float) sumi);
     }
     __device__ static __forceinline__ float apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi = 0;
@@ -6904,16 +7084,43 @@ template<> struct DotG2<16> {
     }
 };
 template<> struct DotG2<23> {
+    struct Raw { int2 q0, q1; int ls_m32; float dw; };
     struct W { int2 v[4]; int ls_m32; float dw; };
-    __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t*) {
+    __device__ static __forceinline__ Raw load_raw(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_iq4_xs* bq4 = (const block_iq4_xs*) vbq + kbx;
+        const uint8_t sl = get_u8_g(bq4->scales_l, iqs / 8);
+        const uint16_t sh = get_u16_g(&bq4->scales_h, 0);
+        const int ls = ((sl >> (iqs & 0x04)) & 0x0F) | (((sh >> (iqs / 2)) & 0x03) << 4);
+        return Raw{get_int2_g(bq4->qs, iqs), get_int2_g(bq4->qs, iqs + 2), ls - 32, get_half_f32_g(&bq4->d)};
+    }
+    __device__ static __forceinline__ W decode(const Raw& raw, const uint32_t*) {
         W r;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) r.v[j] = get_int_from_table_16(get_int_b4(bq4->qs, iqs + j), kvalues_iq4nl);
-        const int ls = ((bq4->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs / 2)) & 0x03) << 4);
-        r.ls_m32 = ls - 32;
-        r.dw = __half2float(bq4->d);
+        r.v[0] = get_int_from_table_16(raw.q0.x, kvalues_iq4nl);
+        r.v[1] = get_int_from_table_16(raw.q0.y, kvalues_iq4nl);
+        r.v[2] = get_int_from_table_16(raw.q1.x, kvalues_iq4nl);
+        r.v[3] = get_int_from_table_16(raw.q1.y, kvalues_iq4nl);
+        r.ls_m32 = raw.ls_m32;
+        r.dw = raw.dw;
         return r;
+    }
+    __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* g) {
+        return decode(load_raw(vbq, kbx, iqs), g);
+    }
+    __device__ static __forceinline__ float2 apply_raw_ds(const Raw& raw, const uint32_t*, const int (&u)[8], float d8) {
+        int sumi = 0;
+        const int qs[4] = {raw.q0.x, raw.q0.y, raw.q1.x, raw.q1.y};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int2 v = get_int_from_table_16(qs[j], kvalues_iq4nl);
+            sumi = ggml_cuda_dp4a(v.x, u[j], sumi);
+            sumi = ggml_cuda_dp4a(v.y, u[j + 4], sumi);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+            asm volatile("" : "+v"(sumi) :: "memory");
+#endif
+        }
+        sumi = __mul24(sumi, raw.ls_m32);
+        const float d = raw.dw * d8;
+        return make_float2(d, (float) sumi);
     }
     __device__ static __forceinline__ float apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi = 0;
@@ -6928,12 +7135,56 @@ template<> struct DotG2<23> {
     }
 };
 template<> struct DotG2<13> {
-    using W = S27<13>::W;
+    struct W { int vl0, vl1, vh0, vh1; uint32_t a01; uint32_t dm32; };
     __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t*) {
-        return S27<13>::load(vbq, kbx, iqs);
+        const block_q5_K* b = (const block_q5_K*) vbq + kbx;
+        const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
+        const int q_off = (iqs / 2) % 4;
+        const uint8_t* ql = b->qs + 16 * bq8_offset + 4 * q_off;
+        const uint8_t* qh = b->qh + 4 * q_off;
+        const int vl0 = get_int_g(ql, 0);
+        const int vl1 = get_int_g(ql, 4);
+        const int vh0 = get_int_g(qh, 0) >> bq8_offset;
+        const int vh1 = get_int_g(qh, 4) >> bq8_offset;
+        const int j = bq8_offset / 2, jm = j & 1;
+        const uint32_t s0 = get_u16_g(b->scales, jm + 0);
+        const uint32_t s2 = get_u16_g(b->scales, jm + 2);
+        const uint32_t s4 = get_u16_g(b->scales, jm + 4);
+        const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
+        const uint16_t a0 = (uint16_t) (((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+        const uint16_t a1 = (uint16_t) (((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+        const uint32_t dm32 = (uint32_t) get_int_g(&b->dm, 0);
+        return W{vl0, vl1, vh0, vh1, (uint32_t) a0 | ((uint32_t) a1 << 16), dm32};
     }
     __device__ static __forceinline__ float apply_blk(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
-        return S27<13>::apply(r, bq8_1, iqs);
+        const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
+        const int q_off = (iqs / 2) % 4;
+        const block_q8_1* b0 = bq8_1 + bq8_offset;
+        const block_q8_1* b1 = b0 + 1;
+        const int* q0 = (const int*) b0->qs + q_off;
+        const int* q1 = (const int*) b1->qs + q_off;
+        const int u0 = q0[0], u1 = q0[4], u2 = q1[0], u3 = q1[4];
+        const float d8_0 = __low2float(b0->ds), d8_1 = __low2float(b1->ds);
+        const int v00 = (r.vl0 & 0x0F0F0F0F) | ((r.vh0 << 4) & 0x10101010);
+        const int v10 = (r.vl1 & 0x0F0F0F0F) | ((r.vh1 << 4) & 0x10101010);
+        const int v01 = ((r.vl0 >> 4) & 0x0F0F0F0F) | (((r.vh0 >> 1) << 4) & 0x10101010);
+        const int v11 = ((r.vl1 >> 4) & 0x0F0F0F0F) | (((r.vh1 >> 1) << 4) & 0x10101010);
+        const int dot1_0 = ggml_cuda_dp4a(v00, u0, ggml_cuda_dp4a(v10, u1, 0));
+        const int dot2_0 = ggml_cuda_dp4a(0x01010101, u0, ggml_cuda_dp4a(0x01010101, u1, 0));
+        const int dot1_1 = ggml_cuda_dp4a(v01, u2, ggml_cuda_dp4a(v11, u3, 0));
+        const int dot2_1 = ggml_cuda_dp4a(0x01010101, u2, ggml_cuda_dp4a(0x01010101, u3, 0));
+        const int sc0 = (int) (r.a01 & 0xFFu);
+        const int sc1 = (int) ((r.a01 >> 8) & 0xFFu);
+        const int m0  = (int) ((r.a01 >> 16) & 0xFFu);
+        const int m1  = (int) (r.a01 >> 24);
+        float sumf_d = 0.0f, sumf_m = 0.0f;
+        sumf_d += d8_0 * __mul24(dot1_0, sc0);
+        sumf_m += d8_0 * __mul24(dot2_0, m0);
+        sumf_d += d8_1 * __mul24(dot1_1, sc1);
+        sumf_m += d8_1 * __mul24(dot2_1, m1);
+        const float dm_d = __half2float(__ushort_as_half((uint16_t) (r.dm32 & 0xFFFFu)));
+        const float dm_m = __half2float(__ushort_as_half((uint16_t) (r.dm32 >> 16)));
+        return dm_d * sumf_d - dm_m * sumf_m;
     }
 };
 
@@ -7109,12 +7360,17 @@ __global__ void __launch_bounds__(256) native_gu_fused2_kernel(const unsigned lo
     }
 }
 
-// Mode 11 & Mode 12 gate/up: 16-lane sub-warp fused gate/up + SwiGLU + Q8_1 (zero idle lanes at n_embd=2560:
-// 80/16 = 5 exact iters, 1 row per sub-warp -> ~55..65 VGPRs -> 4 waves/SIMD!). Accumulates even (k=0,32,64...)
-// and odd (k=16,48...) chunks separately then adds se+so before the 16-lane XOR butterfly -> exact same FP32 tree
-// as 32-lane Mode 7 (bitwise equal!). Supports Q5_K (TG == 13) as well as IQ formats.
+// Mode 11 & Mode 12 gate/up (gfx906 default): 16-lane sub-warp fused gate/up + SwiGLU + Q8_1 (zero idle lanes at
+// n_embd=2560: 80/16 = 5 exact iters, <=64 VGPRs -> 4 waves/SIMD). Uses bank-conflict-free 128-bit SoA LDS
+// (sxq_lo/sxq_hi/sxd, eliminating 3rd __syncthreads() and cutting 8x ds_read_b32 -> 2x ds_read_b128), addrspace(1)
+// global_load_dwordx2/dword weight loads with 2-wide software-pipelined Raw prefetch, v_perm_b32 sign decode, and
+// specialized cn=1..4 passes (0 v_cndmask). Bitwise equal (0 diffs) to Mode 0 / 7 / 11!
 template<int TG>
+#if defined(STRATA_HIP_GFX906)
+__global__ void __launch_bounds__(256, 4) native_gu_fused16_kernel(const unsigned long long* __restrict__ grp_ptr,
+#else
 __global__ void __launch_bounds__(256) native_gu_fused16_kernel(const unsigned long long* __restrict__ grp_ptr,
+#endif
                                                                 const int32_t* __restrict__ grp_start,
                                                                 const int32_t* __restrict__ n_groups,
                                                                 const int32_t* __restrict__ ent_tok,
@@ -7125,7 +7381,7 @@ __global__ void __launch_bounds__(256) native_gu_fused16_kernel(const unsigned l
     using D = DotG2<TG>;
     __shared__ GT sgrid[GridOf<TG>::N];
     __shared__ float res[LDS_NT][64];
-    extern __shared__ int sx_raw[];
+    extern __shared__ __align__(16) int sx_raw[];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int tid = threadIdx.x, sub_lane = tid & 15, sub_id = tid >> 4;
@@ -7140,72 +7396,120 @@ __global__ void __launch_bounds__(256) native_gu_fused16_kernel(const unsigned l
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const int r0 = blockIdx.x * 32;
     block_q8_1* sx = (block_q8_1*) sx_raw;
+    int4* sxq_lo = reinterpret_cast<int4*>(sx_raw);
+    int4* sxq_hi = sxq_lo + (size_t) LDS_NT * xb;
+    float* sxd = reinterpret_cast<float*>(sxq_hi + (size_t) LDS_NT * xb);
     auto wrow = [&](int i) -> const uint8_t* {
         return blob + (i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (i & 31)) * L.gu_row;
     };
     for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
         const int cn = min(LDS_NT, e1 - c0);
         __syncthreads();
-        for (int j = 0; j < cn; ++j) {
-            const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
-            for (int i = tid; i < xb * 9; i += 256) sx_raw[j * xb * 9 + i] = src[i];
+        if constexpr (TG == 13) {
+            for (int j = 0; j < cn; ++j) {
+                const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
+                for (int i = tid; i < xb * 9; i += 256) sx_raw[j * xb * 9 + i] = src[i];
+            }
+        } else {
+            // Single pass: stage Q8_1 into bank-conflict-free 128-bit SoA LDS + inline float d8 conversion (no 3rd barrier!).
+            for (int i = tid; i < cn * xb; i += 256) {
+                const int j = (xb == 80) ? (i >= 240 ? 3 : i >= 160 ? 2 : i >= 80 ? 1 : 0) : (i / xb);
+                const int k = i - j * xb;
+                const block_q8_1* bx = xq + (size_t) ent_tok[c0 + j] * xb + k;
+                const int* src = (const int*) bx->qs;
+                sxq_lo[j * xb + k] = make_int4(src[0], src[1], src[2], src[3]);
+                sxq_hi[j * xb + k] = make_int4(src[4], src[5], src[6], src[7]);
+                sxd[j * xb + k] = __low2float(bx->ds);
+            }
         }
         __syncthreads();
-        if constexpr (TG != 13) {
-            // Pre-convert half2 ds -> float d8 in-place in LDS (0 extra LDS, 0 extra VGPRs, bitwise identical)
-            for (int i = tid; i < cn * xb; i += 256) {
-                const float d8 = __low2float(sx[i].ds);
-                *reinterpret_cast<float*>(&sx[i].ds) = d8;
-            }
-            __syncthreads();
-        }
-        for (int p = 0; p < 4; ++p) {   // 4 passes x 16 sub-warps = 64 rows (32 gate + 32 up), 1 row/sub-warp!
-            const int i0 = p * 16 + sub_id;
-            const uint8_t* w0 = wrow(i0);
-            float se[LDS_NT], so[LDS_NT];
-#pragma unroll
-            for (int j = 0; j < LDS_NT; ++j) { se[j] = 0.0f; so[j] = 0.0f; }
-            for (int k = sub_lane; k < total_k; k += 16) {
-                const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-                const typename D::W wv = D::load(w0, kbx, iqs, sgrid);
-                const bool odd = (k & 16) != 0;
+        if (cn == 1) {
+            // Specialized fast path for single-token expert groups (>85% of groups at 512 experts / top-10):
+            // 0 v_cndmask, 2 scalar accumulators, zero-spill streaming apply_raw_u, <=64 VGPRs (4 waves/SIMD).
+#pragma unroll 1
+            for (int p = 0; p < 4; ++p) {
+                const int i0 = p * 16 + sub_id;
+                const uint8_t* w0 = wrow(i0);
+                float se0 = 0.0f, so0 = 0.0f;
                 if constexpr (TG == 13) {
-                    if (odd) {
 #pragma unroll 1
-                        for (int j = 0; j < cn; ++j) so[j] += D::apply_blk(wv, sx + (size_t) j * xb + kbx * 8, iqs);
-                    } else {
-#pragma unroll 1
-                        for (int j = 0; j < cn; ++j) se[j] += D::apply_blk(wv, sx + (size_t) j * xb + kbx * 8, iqs);
+                    for (int k = sub_lane; k < total_k; k += 16) {
+                        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                        const typename D::W wv = D::load(w0, kbx, iqs, sgrid);
+                        const float dotv = D::apply_blk(wv, sx + kbx * 8, iqs);
+                        if ((k & 16) != 0) so0 += dotv; else se0 += dotv;
                     }
                 } else {
-                    if (odd) {
 #pragma unroll 1
-                        for (int j = 0; j < cn; ++j) {
-                            const block_q8_1& bx = sx[(size_t) j * xb + k];
-                            const int* q8 = (const int*) bx.qs;
-                            int u[8];
+                    for (int k = sub_lane; k < total_k; k += 16) {
+                        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                        const typename D::Raw raw = D::load_raw(w0, kbx, iqs);
+                        const int4 xa = sxq_lo[k];
+                        const int4 xb4 = sxq_hi[k];
+                        const int u[8] = {xa.x, xa.y, xa.z, xa.w, xb4.x, xb4.y, xb4.z, xb4.w};
+                        const float2 ds = D::apply_raw_ds(raw, sgrid, u, sxd[k]);
+                        // Match mode 7 / cn>=2 exact v_fmac_f32 contraction (0 bitwise diffs).
+                        if ((k & 16) != 0) so0 = fmaf(ds.x, ds.y, so0);
+                        else               se0 = fmaf(ds.x, ds.y, se0);
+                    }
+                }
+                float a = __fadd_rn(se0, so0);
 #pragma unroll
-                            for (int q = 0; q < 8; ++q) u[q] = q8[q];
-                            so[j] += D::apply_u(wv, u, *reinterpret_cast<const float*>(&bx.ds));
+                for (int o = 8; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o, 16);
+                if (sub_lane == 0) res[0][i0] = a;
+            }
+        } else {
+#pragma unroll 1
+            for (int p = 0; p < 4; ++p) {
+                const int i0 = p * 16 + sub_id;
+                const uint8_t* w0 = wrow(i0);
+                float se[LDS_NT], so[LDS_NT];
+#pragma unroll
+                for (int j = 0; j < LDS_NT; ++j) { se[j] = 0.0f; so[j] = 0.0f; }
+                if constexpr (TG == 13) {
+#pragma unroll 1
+                    for (int k = sub_lane; k < total_k; k += 16) {
+                        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                        const typename D::W wv = D::load(w0, kbx, iqs, sgrid);
+                        if ((k & 16) != 0) {
+#pragma unroll 1
+                            for (int j = 0; j < cn; ++j) so[j] += D::apply_blk(wv, sx + (size_t) j * xb + kbx * 8, iqs);
+                        } else {
+#pragma unroll 1
+                            for (int j = 0; j < cn; ++j) se[j] += D::apply_blk(wv, sx + (size_t) j * xb + kbx * 8, iqs);
                         }
-                    } else {
+                    }
+                } else {
 #pragma unroll 1
-                        for (int j = 0; j < cn; ++j) {
-                            const block_q8_1& bx = sx[(size_t) j * xb + k];
-                            const int* q8 = (const int*) bx.qs;
-                            int u[8];
-#pragma unroll
-                            for (int q = 0; q < 8; ++q) u[q] = q8[q];
-                            se[j] += D::apply_u(wv, u, *reinterpret_cast<const float*>(&bx.ds));
+                    for (int k = sub_lane; k < total_k; k += 16) {
+                        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                        const typename D::W wv = D::load(w0, kbx, iqs, sgrid);
+                        if ((k & 16) != 0) {
+#pragma unroll 1
+                            for (int j = 0; j < cn; ++j) {
+                                const int4 xa = sxq_lo[j * xb + k];
+                                const int4 xb4 = sxq_hi[j * xb + k];
+                                const int u[8] = {xa.x, xa.y, xa.z, xa.w, xb4.x, xb4.y, xb4.z, xb4.w};
+                                so[j] += D::apply_u(wv, u, sxd[j * xb + k]);
+                            }
+                        } else {
+#pragma unroll 1
+                            for (int j = 0; j < cn; ++j) {
+                                const int4 xa = sxq_lo[j * xb + k];
+                                const int4 xb4 = sxq_hi[j * xb + k];
+                                const int u[8] = {xa.x, xa.y, xa.z, xa.w, xb4.x, xb4.y, xb4.z, xb4.w};
+                                se[j] += D::apply_u(wv, u, sxd[j * xb + k]);
+                            }
                         }
                     }
                 }
-            }
-            for (int j = 0; j < cn; ++j) {
-                float a = __fadd_rn(se[j], so[j]);
+#pragma unroll 1
+                for (int j = 0; j < cn; ++j) {
+                    float a = __fadd_rn(se[j], so[j]);
 #pragma unroll
-                for (int o = 8; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o, 16);
-                if (sub_lane == 0) res[j][i0] = a;
+                    for (int o = 8; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o, 16);
+                    if (sub_lane == 0) res[j][i0] = a;
+                }
             }
         }
         __syncthreads();
@@ -7489,9 +7793,14 @@ __global__ void __launch_bounds__(256) native_gu_fused16_nib_kernel(const unsign
 }
 #endif
 
-// IQ4_NL (20) down, n_ff=640 (total_k=40): 8-lane sub-warps (40/8 = 5 exact iters, 0% idle lanes vs 37.5% idle in 32-lane!),
-// SoA int4 LDS + pre-converted float d8 + <= 64 VGPRs (4 waves/SIMD, 0B spill) + exact Mode 7/11 FP32 tree -> 0 bitwise diffs.
+// IQ4_NL (20) down, n_ff=640 (total_k=40): 8-lane sub-warps (40/8 = 5 exact iters, 0% idle lanes),
+// addrspace(1) global_load_dwordx2 + all-5-step Raw HBM2 prefetch (5x MLP, compile-time k_off, 0 flat_load),
+// SoA int4 LDS + specialized cn=1..4 passes (0 v_cndmask) + <=64 VGPRs (4 waves/SIMD, 0B spill) + exact Mode 7/11 FP32 tree.
+#if defined(STRATA_HIP_GFX906)
+__global__ void __launch_bounds__(256, 4) native_down_lds8_iq4nl_kernel(const unsigned long long* __restrict__ grp_ptr,
+#else
 __global__ void __launch_bounds__(256) native_down_lds8_iq4nl_kernel(const unsigned long long* __restrict__ grp_ptr,
+#endif
                                                                      const int32_t* __restrict__ grp_start,
                                                                      const int32_t* __restrict__ n_groups,
                                                                      const int32_t* __restrict__ ent_dst,
@@ -7506,7 +7815,7 @@ __global__ void __launch_bounds__(256) native_down_lds8_iq4nl_kernel(const unsig
     const uint8_t* blob = (const uint8_t*) grp_ptr[g];
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const int nrow = (int) L.n_embd;
-    static constexpr int k_off[5] = { 0, 32, 16, 8, 24 };
+    constexpr int k_off[5] = { 0, 32, 16, 8, 24 };
     for (int c0 = e0; c0 < e1; c0 += LDS_DOWN_NT) {
         const int cn = min(LDS_DOWN_NT, e1 - c0);
         __syncthreads();
@@ -7520,45 +7829,62 @@ __global__ void __launch_bounds__(256) native_down_lds8_iq4nl_kernel(const unsig
             if ((k & 1) == 0) sxd[j][kbx] = __low2float(xk->ds);
         }
         __syncthreads();
+#pragma unroll 1
         for (int p = 0; p < 2; ++p) {   // 2 passes x 32 sub-warps = 64 rows per block (LDS_RB)
             const int r0 = blockIdx.x * LDS_RB + p * 32 + sub_id;
             if (r0 >= nrow) break;
             const uint8_t* w0 = blob + L.down_off + (size_t) r0 * L.d_row;
-            float s0[LDS_DOWN_NT], s1[LDS_DOWN_NT];
+            // Issue all 5 raw IQ4_NL loads upfront (5x HBM2 MLP, 15 VGPRs, global_load_dwordx2 + ushort!).
+            typename S::Raw raw[5];
 #pragma unroll
-            for (int j = 0; j < LDS_DOWN_NT; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
-            // Exact 32-lane Mode 7/11 FP32 tree: ((k + (k+32)) + (k+16)) + ((k+8) + (k+24)), then 8-lane XOR 4,2,1.
-            // Only k+32 contracts with k inside Mode 11's loop; k+16, k+8, k+24 are cross-lane warp_sum adds (__fadd_rn).
-#pragma unroll 1
             for (int st = 0; st < 5; ++st) {
                 const int k = sub_lane + k_off[st];
-                const int kbx = k >> 1;
-                const typename S::W wv = S::load(w0, kbx, 2 * (k & 1));
-                if (st < 2) {
-#pragma unroll 1
-                    for (int j = 0; j < cn; ++j) {
-                        const int4 x = sxq[j][k];
-                        s0[j] += S::apply_u(wv, make_int2(x.x, x.y), make_int2(x.z, x.w), sxd[j][kbx]);
-                    }
-                } else if (st == 2) {
-#pragma unroll 1
-                    for (int j = 0; j < cn; ++j) {
-                        const int4 x = sxq[j][k];
-                        s0[j] = __fadd_rn(s0[j], S::apply_u(wv, make_int2(x.x, x.y), make_int2(x.z, x.w), sxd[j][kbx]));
-                    }
-                } else {
-#pragma unroll 1
-                    for (int j = 0; j < cn; ++j) {
-                        const int4 x = sxq[j][k];
-                        s1[j] = __fadd_rn(s1[j], S::apply_u(wv, make_int2(x.x, x.y), make_int2(x.z, x.w), sxd[j][kbx]));
-                    }
-                }
+                raw[st] = S::load_raw(w0, k >> 1, 2 * (k & 1));
             }
-            for (int j = 0; j < cn; ++j) {
-                float a = __fadd_rn(s0[j], s1[j]);
+            if (cn == 1) {
+                float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+                for (int st = 0; st < 5; ++st) {
+                    const int k = sub_lane + k_off[st];
+                    const typename S::W wv = S::decode(raw[st]);
+                    const int4 x = sxq[0][k];
+                    const float v = S::apply_u(wv, make_int2(x.x, x.y), make_int2(x.z, x.w), sxd[0][k >> 1]);
+                    if (st < 2) s0 += v;
+                    else if (st == 2) s0 = __fadd_rn(s0, v);
+                    else s1 = __fadd_rn(s1, v);
+#if defined(__HIP_DEVICE_COMPILE__)
+                    __builtin_amdgcn_sched_barrier(0);
+#endif
+                }
+                float a = __fadd_rn(s0, s1);
 #pragma unroll
                 for (int o = 4; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o, 8);
-                if (sub_lane == 0) out[(size_t) ent_dst[c0 + j] * L.n_embd + r0] = a;
+                if (sub_lane == 0) out[(size_t) ent_dst[c0] * L.n_embd + r0] = a;
+            } else {
+                float s0[LDS_DOWN_NT], s1[LDS_DOWN_NT];
+#pragma unroll
+                for (int j = 0; j < LDS_DOWN_NT; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
+#pragma unroll
+                for (int st = 0; st < 5; ++st) {
+                    const int k = sub_lane + k_off[st];
+                    const int kbx = k >> 1;
+                    const typename S::W wv = S::decode(raw[st]);
+#pragma unroll 1
+                    for (int j = 0; j < cn; ++j) {
+                        const int4 x = sxq[j][k];
+                        const float v = S::apply_u(wv, make_int2(x.x, x.y), make_int2(x.z, x.w), sxd[j][kbx]);
+                        if (st < 2) s0[j] += v;
+                        else if (st == 2) s0[j] = __fadd_rn(s0[j], v);
+                        else s1[j] = __fadd_rn(s1[j], v);
+                    }
+                }
+#pragma unroll 1
+                for (int j = 0; j < cn; ++j) {
+                    float a = __fadd_rn(s0[j], s1[j]);
+#pragma unroll
+                    for (int o = 4; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o, 8);
+                    if (sub_lane == 0) out[(size_t) ent_dst[c0 + j] * L.n_embd + r0] = a;
+                }
             }
         }
     }

@@ -47,4 +47,7 @@ size_t vhead_bitplane_bytes(const BitplaneHeadHandle* h);
 bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int32_t* out_tokens, void* stream,
                            uint32_t* out_nonfinite = nullptr, int nonfinite_stride = 0);
 
+/// Test/benchmark helper for gfx906 Stage-1 variant selection (-1 = default/env, 0 = lds_R2, 1 = nol_R2, 2 = lds_R4).
+void vhead_bitplane_set_gfx906_mode(int mode);
+
 }  // namespace strata::kernels
