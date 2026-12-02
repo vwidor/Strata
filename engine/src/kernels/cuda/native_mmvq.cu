@@ -3060,10 +3060,10 @@ __global__ void native_mmvq_wave_ktiled_kernel(const typename F::Block* __restri
     constexpr bool HAS_DOT2 = WO::kHasDot2;
     constexpr bool D8_ONLY = WO::kD8Only;
     static_assert(64 % F::T == 0 && LOG2_TQ > 0, "a block's threads must tile the wavefront with pow2 TILE_Q8");
-    __shared__ int sxq[NCOLS][WO::kXqSize];
-    __shared__ float sxd[NCOLS][TILE_Q8];
-    __shared__ float sxs[D8_ONLY ? 1 : NCOLS][D8_ONLY ? 1 : TILE_Q8];
-    __shared__ int sdot2[HAS_DOT2 ? NCOLS : 1][HAS_DOT2 ? TILE_Q8 : 1][4];
+    __shared__ int sxq[NCOLS * WO::kXqSize];
+    __shared__ float sxd[NCOLS * TILE_Q8];
+    __shared__ float sxs[(D8_ONLY ? 1 : NCOLS) * (D8_ONLY ? 1 : TILE_Q8)];
+    __shared__ int sdot2[(HAS_DOT2 ? NCOLS : 1) * (HAS_DOT2 ? TILE_Q8 : 1)][4];
     const int tid = int(threadIdx.x);
     const int lane = tid & 63;
     const int row0 = (int(blockIdx.x) * 4 + (tid >> 6)) * R;
@@ -3088,8 +3088,9 @@ __global__ void native_mmvq_wave_ktiled_kernel(const typename F::Block* __restri
                 const int u1 = src[q + 4];
                 half2 ds_v{};
                 if (q == 0) ds_v = bx.ds;
-                WO::xstore_lds(sxq[j], sxd[j], D8_ONLY ? nullptr : sxs[j],
-                               HAS_DOT2 ? sdot2[j] : nullptr, bl, q, u0, u1, ds_v);
+                WO::xstore_lds(sxq + j * WO::kXqSize, sxd + j * TILE_Q8,
+                               D8_ONLY ? nullptr : (sxs + j * TILE_Q8),
+                               HAS_DOT2 ? (sdot2 + j * TILE_Q8) : nullptr, bl, q, u0, u1, ds_v);
             }
         }
         __syncthreads();
@@ -3103,16 +3104,29 @@ __global__ void native_mmvq_wave_ktiled_kernel(const typename F::Block* __restri
                     wv[i] = WO::wload(w + std::size_t(wrow) * blocks_per_row + kbx, kqs);
                 }
             }
+            // Step flat LDS slice offsets in SGPRs so LLVM LICM cannot hoist NCOLS*4 per-token LDS addresses
+            // to the kernel prologue and spill them under 4-wave/SIMD occupancy bounds.
+            int off_q = 0, off_d = 0;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+            asm volatile("" : "+s"(off_q), "+s"(off_d));
+#endif
             constexpr bool PIPE_X = WO::kPipeX && (R <= 2) && (NCOLS >= 2) && (NCOLS <= 4);
             if constexpr (PIPE_X) {
-                typename WO::X xv_cur = WO::xload_lds(sxq[0], sxd[0], D8_ONLY ? nullptr : sxs[0],
-                                                      HAS_DOT2 ? sdot2[0] : nullptr, sub_blk, kqs);
+                typename WO::X xv_cur = WO::xload_lds(sxq + off_q, sxd + off_d,
+                                                      D8_ONLY ? nullptr : (sxs + off_d),
+                                                      HAS_DOT2 ? (sdot2 + off_d) : nullptr, sub_blk, kqs);
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j) {
                     typename WO::X xv_nxt;
                     if (j + 1 < NCOLS) {
-                        xv_nxt = WO::xload_lds(sxq[j + 1], sxd[j + 1], D8_ONLY ? nullptr : sxs[j + 1],
-                                               HAS_DOT2 ? sdot2[j + 1] : nullptr, sub_blk, kqs);
+                        off_q += WO::kXqSize;
+                        off_d += TILE_Q8;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+                        asm volatile("" : "+s"(off_q), "+s"(off_d));
+#endif
+                        xv_nxt = WO::xload_lds(sxq + off_q, sxd + off_d,
+                                               D8_ONLY ? nullptr : (sxs + off_d),
+                                               HAS_DOT2 ? (sdot2 + off_d) : nullptr, sub_blk, kqs);
                     }
 #pragma unroll
                     for (int i = 0; i < R; ++i) {
@@ -3127,11 +3141,19 @@ __global__ void native_mmvq_wave_ktiled_kernel(const typename F::Block* __restri
             } else {
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j) {
-                    const typename WO::X xv = WO::xload_lds(sxq[j], sxd[j], D8_ONLY ? nullptr : sxs[j],
-                                                            HAS_DOT2 ? sdot2[j] : nullptr, sub_blk, kqs);
+                    const typename WO::X xv = WO::xload_lds(sxq + off_q, sxd + off_d,
+                                                            D8_ONLY ? nullptr : (sxs + off_d),
+                                                            HAS_DOT2 ? (sdot2 + off_d) : nullptr, sub_blk, kqs);
 #pragma unroll
                     for (int i = 0; i < R; ++i) {
                         if (row0 + i < n_out) tmp[j][i] += WO::dot(wv[i], xv);
+                    }
+                    if (j + 1 < NCOLS) {
+                        off_q += WO::kXqSize;
+                        off_d += TILE_Q8;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+                        asm volatile("" : "+s"(off_q), "+s"(off_d));
+#endif
                     }
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
 #pragma unroll

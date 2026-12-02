@@ -6829,19 +6829,22 @@ __device__ __forceinline__ int apply_nib_sign(int g, uint32_t n) {
 
 template<int TY> struct DotG2;
 template<> struct DotG2<22> {
-    struct Raw { int qs; int signs; int qh; int sc; float dw; };
+    struct Raw { int qs; int signs; uint32_t meta; };
     struct W { int g[8]; int ls0, ls1; float dw; };
     __device__ static __forceinline__ Raw load_raw(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_iq2_s* bq2 = (const block_iq2_s*) vbq + kbx;
-        return Raw{get_int_g(bq2->qs, iqs / 2), get_int_g(bq2->qs, QK_K / 32 + iqs / 2),
-                   (int) get_u8_g(bq2->qh, iqs / 2), (int) get_u8_g(bq2->scales, iqs / 2), get_half_f32_g(&bq2->d)};
+        const uint32_t meta = (uint32_t) get_u8_g(bq2->qh, iqs / 2)
+                            | ((uint32_t) get_u8_g(bq2->scales, iqs / 2) << 8)
+                            | ((uint32_t) get_u16_g(&bq2->d, 0) << 16);
+        return Raw{get_int_g(bq2->qs, iqs / 2), get_int_g(bq2->qs, QK_K / 32 + iqs / 2), meta};
     }
     __device__ static __forceinline__ W decode(const Raw& raw, const uint64_t* __restrict__ grid) {
         const uint32_t qs32 = (uint32_t) raw.qs, sg32 = (uint32_t) raw.signs;
-        const int qh = raw.qh;
+        const int qh = (int) (raw.meta & 0xFFu);
+        const int sc = (int) ((raw.meta >> 8) & 0xFFu);
         W r;
-        r.ls0 = raw.sc & 0x0F;
-        r.ls1 = raw.sc >> 4;
+        r.ls0 = sc & 0x0F;
+        r.ls1 = sc >> 4;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const uint32_t q_byte = (qs32 >> (4 * l0)) & 0xFFu;
@@ -6849,8 +6852,11 @@ template<> struct DotG2<22> {
             const uint32_t sg = (sg32 >> (4 * l0)) & 0xFFu;
             r.g[l0 + 0] = apply_nib_sign(grid_pos[0], sg);
             r.g[l0 + 1] = apply_nib_sign(grid_pos[1], sg >> 4);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+            asm volatile("" : "+v"(r.g[l0 + 1]) :: "memory");
+#endif
         }
-        r.dw = raw.dw;
+        r.dw = __half2float(__ushort_as_half((uint16_t) (raw.meta >> 16)));
         return r;
     }
     __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint64_t* __restrict__ grid) {
@@ -6858,7 +6864,8 @@ template<> struct DotG2<22> {
     }
     __device__ static __forceinline__ float apply_raw_u(const Raw& raw, const uint64_t* __restrict__ grid, const int (&u)[8], float d8) {
         const uint32_t qs32 = (uint32_t) raw.qs, sg32 = (uint32_t) raw.signs;
-        const int qh = raw.qh;
+        const int qh = (int) (raw.meta & 0xFFu);
+        const int sc = (int) ((raw.meta >> 8) & 0xFFu);
         int sumi0 = 0, sumi1 = 0;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
@@ -6870,14 +6877,20 @@ template<> struct DotG2<22> {
             if (l0 < 4) {
                 sumi0 = ggml_cuda_dp4a(g0, u[l0 + 0], sumi0);
                 sumi0 = ggml_cuda_dp4a(g1, u[l0 + 1], sumi0);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+                asm volatile("" : "+v"(sumi0) :: "memory");
+#endif
             } else {
                 sumi1 = ggml_cuda_dp4a(g0, u[l0 + 0], sumi1);
                 sumi1 = ggml_cuda_dp4a(g1, u[l0 + 1], sumi1);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+                asm volatile("" : "+v"(sumi1) :: "memory");
+#endif
             }
         }
-        const int ls0 = raw.sc & 0x0F, ls1 = raw.sc >> 4;
+        const int ls0 = sc & 0x0F, ls1 = sc >> 4;
         const int sumi = (__mul24(sumi0, ls0) + __mul24(sumi1, ls1) + (sumi0 + sumi1) / 2) / 4;
-        const float d = raw.dw * d8;
+        const float d = __half2float(__ushort_as_half((uint16_t) (raw.meta >> 16))) * d8;
         return d * sumi;
     }
     __device__ static __forceinline__ float apply_u(const W& r, const int (&u)[8], float d8) {
@@ -6911,6 +6924,9 @@ template<> struct DotG2<18> {
             const uint32_t sg = v | ((__popc(v) & 1u) << 7);
             r.g[l0 + 0] = apply_nib_sign(grid_pos.x, sg);
             r.g[l0 + 1] = apply_nib_sign(grid_pos.y, sg >> 4);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+            asm volatile("" : "+v"(r.g[l0 + 1]) :: "memory");
+#endif
         }
         r.ls = aux32 >> 28;
         r.dw = raw.dw;
@@ -6931,6 +6947,9 @@ template<> struct DotG2<18> {
             const uint32_t sg = v | ((__popc(v) & 1u) << 7);
             sumi = ggml_cuda_dp4a(apply_nib_sign(grid_pos.x, sg), u[l0 + 0], sumi);
             sumi = ggml_cuda_dp4a(apply_nib_sign(grid_pos.y, sg >> 4), u[l0 + 1], sumi);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+            asm volatile("" : "+v"(sumi) :: "memory");
+#endif
         }
         sumi = (__mul24((int) (aux32 >> 28), sumi) + sumi / 2) / 2;
         const float d = raw.dw * d8;
@@ -6946,18 +6965,20 @@ template<> struct DotG2<18> {
     }
 };
 template<> struct DotG2<21> {
-    struct Raw { int2 qs; int signs; int qh; int ls; float dw; };
+    struct Raw { int2 qs; int signs; uint32_t meta; };
     struct W { int g[8]; int ls; float dw; };
     __device__ static __forceinline__ Raw load_raw(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_iq3_s* bq3 = (const block_iq3_s*) vbq + kbx;
-        const int ls = 1 + 2 * ((get_u8_g(bq3->scales, iqs / 4) >> ((iqs << 1) & 0x04)) & 0x0F);
-        return Raw{get_int2_g(bq3->qs, iqs), get_int_g(bq3->signs, iqs / 2),
-                   (int) get_u8_g(bq3->qh, iqs / 2), ls, get_half_f32_g(&bq3->d)};
+        const uint32_t ls = (uint32_t) (1 + 2 * ((get_u8_g(bq3->scales, iqs / 4) >> ((iqs << 1) & 0x04)) & 0x0F));
+        const uint32_t meta = (uint32_t) get_u8_g(bq3->qh, iqs / 2)
+                            | (ls << 8)
+                            | ((uint32_t) get_u16_g(&bq3->d, 0) << 16);
+        return Raw{get_int2_g(bq3->qs, iqs), get_int_g(bq3->signs, iqs / 2), meta};
     }
     __device__ static __forceinline__ W decode(const Raw& raw, const uint32_t* __restrict__ grid) {
         const uint32_t q0 = (uint32_t) raw.qs.x, q1 = (uint32_t) raw.qs.y;
         const uint32_t sg32 = (uint32_t) raw.signs;
-        const int qh = raw.qh;
+        const int qh = (int) (raw.meta & 0xFFu);
         W r;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
@@ -6968,9 +6989,12 @@ template<> struct DotG2<21> {
             const uint32_t sg = (sg32 >> (4 * l0)) & 0xFFu;
             r.g[l0 + 0] = apply_nib_sign(grid_pos.x, sg);
             r.g[l0 + 1] = apply_nib_sign(grid_pos.y, sg >> 4);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+            asm volatile("" : "+v"(r.g[l0 + 1]) :: "memory");
+#endif
         }
-        r.ls = raw.ls;
-        r.dw = raw.dw;
+        r.ls = (int) ((raw.meta >> 8) & 0xFFu);
+        r.dw = __half2float(__ushort_as_half((uint16_t) (raw.meta >> 16)));
         return r;
     }
     __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ grid) {
@@ -6978,7 +7002,7 @@ template<> struct DotG2<21> {
     }
     __device__ static __forceinline__ float apply_raw_u(const Raw& raw, const uint32_t* __restrict__ grid, const int (&u)[8], float d8) {
         const uint32_t q0 = (uint32_t) raw.qs.x, q1 = (uint32_t) raw.qs.y, sg32 = (uint32_t) raw.signs;
-        const int qh = raw.qh;
+        const int qh = (int) (raw.meta & 0xFFu);
         int sumi = 0;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
@@ -6989,9 +7013,12 @@ template<> struct DotG2<21> {
             const uint32_t sg = (sg32 >> (4 * l0)) & 0xFFu;
             sumi = ggml_cuda_dp4a(apply_nib_sign(grid_pos.x, sg), u[l0 + 0], sumi);
             sumi = ggml_cuda_dp4a(apply_nib_sign(grid_pos.y, sg >> 4), u[l0 + 1], sumi);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+            asm volatile("" : "+v"(sumi) :: "memory");
+#endif
         }
-        sumi = __mul24(sumi, raw.ls);
-        const float d = raw.dw * d8;
+        sumi = __mul24(sumi, (int) ((raw.meta >> 8) & 0xFFu));
+        const float d = __half2float(__ushort_as_half((uint16_t) (raw.meta >> 16))) * d8;
         return d * sumi;
     }
     __device__ static __forceinline__ float apply_u(const W& r, const int (&u)[8], float d8) {
@@ -7039,6 +7066,9 @@ template<> struct DotG2<16> {
             const uint32_t sg = v | ((__popc(v) & 1u) << 7);
             sumi = ggml_cuda_dp4a(apply_nib_sign((int) grid_pos.x, sg), u[k0 + 0], sumi);
             sumi = ggml_cuda_dp4a(apply_nib_sign((int) grid_pos.y, sg >> 4), u[k0 + 1], sumi);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+            asm volatile("" : "+v"(sumi) :: "memory");
+#endif
         }
         sumi = __mul24(sumi, (int) (aux32 >> 27 | 1u)) / 8;
         const float d = raw.dw * d8;
@@ -7084,6 +7114,9 @@ template<> struct DotG2<23> {
             const int2 v = get_int_from_table_16(qs[j], kvalues_iq4nl);
             sumi = ggml_cuda_dp4a(v.x, u[j], sumi);
             sumi = ggml_cuda_dp4a(v.y, u[j + 4], sumi);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+            asm volatile("" : "+v"(sumi) :: "memory");
+#endif
         }
         sumi = __mul24(sumi, raw.ls_m32);
         const float d = raw.dw * d8;
