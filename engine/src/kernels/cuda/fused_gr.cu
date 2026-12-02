@@ -4557,23 +4557,28 @@ void launch_q8_wave_t(const GrMulti& m, float* part, float* ssg, cudaStream_t st
     gr_up_q8_wave_kernel<T><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
 }
 
-// Phase 7A (opt-in STRATA_GR_SPLIT=6 on gfx906): Folded 2-kernel wave64 FP16 (v_dot2_f32_f16) hyper-connection read
-// with exact BF16 weights (+0 MiB VRAM), per-32-element block max scaling before FP16 cast (overflow/underflow-free
-// on arbitrary unnormalized residuals), and atomic-free 32-column Q8_1 epilogue (STRATA_QFUSE_HC=1).
-// Cuts 480 -> 192 launches/window vs STRATA_GR_SPLIT=3 while preserving full BF16 weight precision.
+// Phase 7A (opt-in STRATA_GR_SPLIT=6 on gfx906): Folded 2-kernel high-parallelism wave64 FP16 (v_dot2_f32_f16)
+// hyper-connection read with exact BF16 weights (+0 MiB VRAM), per-32-element block-max scaling before FP16 cast
+// (zero FP16 overflow/underflow on arbitrary unnormalized residuals), and fused Q8_1 epilogue (STRATA_QFUSE_HC=1).
+// Down: 820 CTAs (41 row-groups x 20 stream-aligned 512-col slices), 8 rows/CTA (1 row per 32-lane half-wave), unrolled T.
+// Up:   160 CTAs (UPM_BLOCKS = N/16), 256 threads, folded rs/lo/inject reduction + gr_up_fast2 2-way ILP + gr_q8_tail.
+constexpr int F16F_THREADS = 256;       // 4 wave64s = 8 half-waves of 32 lanes (8 rows/CTA -> 41x20 = 820 CTAs)
+constexpr int F16F_HW = F16F_THREADS / 32;
+constexpr int F16F_RG = LR / F16F_HW;   // 320 / 8 = 40
+
 template <int T>
-__global__ void __launch_bounds__(Q8W_THREADS) gr_down_f16_wave_kernel(GrMulti m, float* __restrict__ part,
-                                                                       float* __restrict__ ssg) {
+__global__ void __launch_bounds__(F16F_THREADS) gr_down_f16_wave_kernel(GrMulti m, float* __restrict__ part,
+                                                                        float* __restrict__ ssg) {
 #if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__)
     __shared__ __align__(16) _Float16 xs_h[T][Q8W_KC];
     __shared__ float xs_sc[T][Q8W_BLKS];
     __shared__ float s_ss[T][Q8W_BLKS];
     const int t = threadIdx.x, hw = t >> 5, hl = t & 31;
     const int rg = blockIdx.x, kc = blockIdx.y, c = kc / Q8W_CPS;
-    const bool inj = (rg == Q8W_RG);
+    const bool inj = (rg == F16F_RG);
     if (inj && m.a[0].w_inject == nullptr) return;
 
-    // Phase 2A: Exact FP32 BF16 inject rows (4 rows total), skipping Phase 1 since rg == Q8W_RG != 0.
+    // Phase 2A: Exact FP32 BF16 inject rows (4 rows total), skipping Phase 1 since rg == F16F_RG != 0.
     if (inj) {
         if (hw >= HC) return;
         const int row = hw;
@@ -4615,9 +4620,14 @@ __global__ void __launch_bounds__(Q8W_THREADS) gr_down_f16_wave_kernel(GrMulti m
         return;
     }
 
+    // Prefetch this half-wave's single weight row in flight while staging xs_h in LDS!
+    const int row = rg * F16F_HW + hw;
+    const uint4* w4_0 = reinterpret_cast<const uint4*>(m.a[0].w_down + (size_t) row * D + (size_t) kc * Q8W_KC);
+    const uint4 wraw_a = __ldg(w4_0 + hl);
+    const uint4 wraw_b = __ldg(w4_0 + hl + 32);
+
     // Phase 1: Folded gr_norm (R' = R + bo_prev * 2*sigmoid(inj_prev/HC)) + per-32 block-max scaled FP16 pack.
-#pragma unroll 1
-    for (int idx = hw; idx < T * Q8W_BLKS; idx += Q8W_HW) {
+    for (int idx = hw; idx < T * Q8W_BLKS; idx += F16F_HW) {
         const int k = idx / Q8W_BLKS, bl = idx - k * Q8W_BLKS;
         const int col = kc * Q8W_KC + bl * 32 + hl;
         const FusedGrArgs& a = m.a[k];
@@ -4646,44 +4656,41 @@ __global__ void __launch_bounds__(Q8W_THREADS) gr_down_f16_wave_kernel(GrMulti m
         ssg[t * Q8W_NKC + kc] = s;
     }
 
-    // Phase 2B: Coalesced 128-bit BF16 down loads -> hoisted FP16 unpack -> v_dot2_f32_f16 (1 row at a time -> <= 64 VGPRs = 2x occupancy!).
-    const int row0 = (rg * Q8W_HW + hw) * Q8W_RPW;
+    // Phase 2B: Unpack 16 BF16 weights -> 8 f16x2 ONCE, unroll across all T tokens with 2-way ILP (a0/b0), then reduce!
+    const Bf16x8 u0a = unpack8(wraw_a);
+    const Bf16x8 u0b = unpack8(wraw_b);
+    const strata_gr_f16x2 wa0 = gr_f2h2(u0a.a.x, u0a.a.y), wa1 = gr_f2h2(u0a.a.z, u0a.a.w);
+    const strata_gr_f16x2 wa2 = gr_f2h2(u0a.b.x, u0a.b.y), wa3 = gr_f2h2(u0a.b.z, u0a.b.w);
+    const strata_gr_f16x2 wb0 = gr_f2h2(u0b.a.x, u0b.a.y), wb1 = gr_f2h2(u0b.a.z, u0b.a.w);
+    const strata_gr_f16x2 wb2 = gr_f2h2(u0b.b.x, u0b.b.y), wb3 = gr_f2h2(u0b.b.z, u0b.b.w);
     const int bl0 = hl >> 2;
     const int bl1 = 8 + (hl >> 2);
     const int off0 = hl * 8;
     const int off1 = 256 + hl * 8;
-
-#pragma unroll 1
-    for (int p = 0; p < Q8W_RPW; ++p) {
-        const int r0 = row0 + p;
-        const uint4* w4_0 = reinterpret_cast<const uint4*>(m.a[0].w_down + (size_t) r0 * D + (size_t) kc * Q8W_KC);
-        const Bf16x8 u0a = unpack8(__ldg(w4_0 + hl));
-        const Bf16x8 u0b = unpack8(__ldg(w4_0 + hl + 32));
-        const strata_gr_f16x2 w0a0 = gr_f2h2(u0a.a.x, u0a.a.y), w0a1 = gr_f2h2(u0a.a.z, u0a.a.w);
-        const strata_gr_f16x2 w0a2 = gr_f2h2(u0a.b.x, u0a.b.y), w0a3 = gr_f2h2(u0a.b.z, u0a.b.w);
-        const strata_gr_f16x2 w0b0 = gr_f2h2(u0b.a.x, u0b.a.y), w0b1 = gr_f2h2(u0b.a.z, u0b.a.w);
-        const strata_gr_f16x2 w0b2 = gr_f2h2(u0b.b.x, u0b.b.y), w0b3 = gr_f2h2(u0b.b.z, u0b.b.w);
-#pragma unroll 1
-        for (int k = 0; k < T; ++k) {
-            const uint4 x0_raw = *reinterpret_cast<const uint4*>(&xs_h[k][off0]);
-            const uint4 x1_raw = *reinterpret_cast<const uint4*>(&xs_h[k][off1]);
-            const strata_gr_f16x2* x0 = reinterpret_cast<const strata_gr_f16x2*>(&x0_raw);
-            const strata_gr_f16x2* x1 = reinterpret_cast<const strata_gr_f16x2*>(&x1_raw);
-            const float sc0 = xs_sc[k][bl0];
-            const float sc1 = xs_sc[k][bl1];
-            float a0 = gr_fdot2(w0a0, x0[0], 0.0f);
-            a0 = gr_fdot2(w0a1, x0[1], a0);
-            a0 = gr_fdot2(w0a2, x0[2], a0);
-            a0 = gr_fdot2(w0a3, x0[3], a0);
-            float b0 = gr_fdot2(w0b0, x1[0], 0.0f);
-            b0 = gr_fdot2(w0b1, x1[1], b0);
-            b0 = gr_fdot2(w0b2, x1[2], b0);
-            b0 = gr_fdot2(w0b3, x1[3], b0);
-            float v0 = fmaf(a0, sc0, b0 * sc1);
+    float acc[T];
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) v0 += __shfl_xor(v0, o);
-            if (hl == 0) part[((size_t) k * Q8W_NKC + kc) * PR + r0] = v0;
-        }
+    for (int k = 0; k < T; ++k) {
+        const uint4 x0_raw = *reinterpret_cast<const uint4*>(&xs_h[k][off0]);
+        const uint4 x1_raw = *reinterpret_cast<const uint4*>(&xs_h[k][off1]);
+        const strata_gr_f16x2* x0 = reinterpret_cast<const strata_gr_f16x2*>(&x0_raw);
+        const strata_gr_f16x2* x1 = reinterpret_cast<const strata_gr_f16x2*>(&x1_raw);
+        float a0 = gr_fdot2(wa0, x0[0], 0.0f);
+        float b0 = gr_fdot2(wb0, x1[0], 0.0f);
+        a0 = gr_fdot2(wa1, x0[1], a0);
+        b0 = gr_fdot2(wb1, x1[1], b0);
+        a0 = gr_fdot2(wa2, x0[2], a0);
+        b0 = gr_fdot2(wb2, x1[2], b0);
+        a0 = gr_fdot2(wa3, x0[3], a0);
+        b0 = gr_fdot2(wb3, x1[3], b0);
+        acc[k] = fmaf(a0, xs_sc[k][bl0], b0 * xs_sc[k][bl1]);
+        if constexpr (T >= 6) __builtin_amdgcn_sched_barrier(0);
+    }
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        float v = acc[k];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o);
+        if (hl == 0) part[((size_t) k * Q8W_NKC + kc) * PR + row] = v;
     }
 #else
     (void) m; (void) part; (void) ssg;
@@ -4691,32 +4698,44 @@ __global__ void __launch_bounds__(Q8W_THREADS) gr_down_f16_wave_kernel(GrMulti m
 }
 
 template <int T>
-__global__ void __launch_bounds__(Q32_THREADS) gr_up_f16_wave_kernel(GrMulti m, const float* __restrict__ part,
-                                                                     const float* __restrict__ ssg) {
+__global__ void __launch_bounds__(THREADS) gr_up_f16_wave_kernel(GrMulti m, const float* __restrict__ part,
+                                                                 const float* __restrict__ ssg) {
 #if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__)
-    constexpr int UP_BLKS = LR / 32;   // 10 blocks of 32 per up row
-    constexpr int UP_STEPS = LR / 64;  // 5 steps of 64 BF16 elements (8 lanes x 16 B = 128 B)
-    __shared__ __align__(16) _Float16 lo_h[T][LR];
+    constexpr int UP_BLKS = LR / 32;   // 10 blocks of 32
+    constexpr int TM = (LR / 8 - 32) / 8;   // 1 for LR=320
+    __shared__ __align__(16) strata_gr_f16x2 lo16[T][LR / 2];
     __shared__ float lo_sc[T][UP_BLKS];
     __shared__ float rsS[T][HC];
-    __shared__ float g[T][HC][Q32_COLS];
+    __shared__ float g[T][HC][UPM_COLS];
     const int t = threadIdx.x, hw = t >> 5, hl = t & 31;
-    const int d0 = blockIdx.x * Q32_COLS;
+    const int j = t & 7, grp = t >> 3;
+    const int d0 = blockIdx.x * UPM_COLS;
+    const bool apply = j < T && m.a[j < T ? j : 0].apply;
+
+    // Prefetch pass 0 weights to overlap with folded finish/norm reduction!
+    uint4 wq[4 + TM + (TM == 0)];
+    {
+        const int r = grp, c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
+        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) wq[q] = __ldg(w4 + j + 8 * q);
+#pragma unroll
+        for (int mm = 0; mm < TM; ++mm) wq[4 + mm] = __ldg(w4 + 32 + j + 8 * mm);
+    }
 
     if (t < T * HC) {
         const int k = t / HC, c = t - k * HC;
         float ss = 0.0f;
 #pragma unroll
-        for (int j = 0; j < Q8W_CPS; ++j) ss += ssg[k * Q8W_NKC + c * Q8W_CPS + j];
+        for (int jj = 0; jj < Q8W_CPS; ++jj) ss += ssg[k * Q8W_NKC + c * Q8W_CPS + jj];
         const float r = rsqrtf(ss / (float) N + m.a[k].eps);
         rsS[k][c] = r;
         if (blockIdx.x == 0) m.a[k].rs[c] = r;
     }
     __syncthreads();
 
-    // Reduce down partials -> SiLU -> per-32 block-max scaled FP16 directly into lo_h/lo_sc in LDS.
-    constexpr int UP_HW = Q32_THREADS / 32;  // 16 half-waves
-#pragma unroll 1
+    // Reduce down partials -> SiLU -> per-32 block-max scaled FP16 directly into lo16/lo_sc in LDS.
+    constexpr int UP_HW = THREADS / 32;  // 8 half-waves
     for (int idx = hw; idx < T * UP_BLKS; idx += UP_HW) {
         const int k = idx / UP_BLKS, bl = idx - k * UP_BLKS;
         const int r = bl * 32 + hl;
@@ -4725,7 +4744,7 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_f16_wave_kernel(GrMulti m, 
         for (int c = 0; c < HC; ++c) {
             float p = 0.0f;
 #pragma unroll
-            for (int j = 0; j < Q8W_CPS; ++j) p += part[((size_t) k * Q8W_NKC + c * Q8W_CPS + j) * PR + r];
+            for (int jj = 0; jj < Q8W_CPS; ++jj) p += part[((size_t) k * Q8W_NKC + c * Q8W_CPS + jj) * PR + r];
             sum = fmaf(rsS[k][c], p, sum);
         }
         const float x = sum / (float) HC;
@@ -4735,7 +4754,9 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_f16_wave_kernel(GrMulti m, 
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o));
         const float inv_s = amax > 0.0f ? (1.0f / amax) : 0.0f;
-        lo_h[k][r] = (_Float16) (lv * inv_s);
+        const float scaled = lv * inv_s;
+        const float neighbor = __shfl_xor(scaled, 1);
+        if ((hl & 1) == 0) lo16[k][r >> 1] = gr_f2h2(scaled, neighbor);
         if (hl == 0) lo_sc[k][bl] = amax;
     }
     if (blockIdx.x == 0 && t < T * HC) {
@@ -4746,7 +4767,7 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_f16_wave_kernel(GrMulti m, 
             for (int c = 0; c < HC; ++c) {
                 float p = 0.0f;
 #pragma unroll
-                for (int j = 0; j < Q8W_CPS; ++j) p += part[((size_t) k * Q8W_NKC + c * Q8W_CPS + j) * PR + LR + rr];
+                for (int jj = 0; jj < Q8W_CPS; ++jj) p += part[((size_t) k * Q8W_NKC + c * Q8W_CPS + jj) * PR + LR + rr];
                 sum = fmaf(rsS[k][c], p, sum);
             }
             m.a[k].inject_out[rr] = sum;
@@ -4754,76 +4775,75 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_f16_wave_kernel(GrMulti m, 
     }
     __syncthreads();
 
-    // Up projection: 8 lanes/row -> 64 rows/iter x 2 iters = 128 rows (HC=4 x Q32_COLS=32).
-    const int grp = t >> 3, sl = t & 7;
-#pragma unroll 1
-    for (int qq = 0; qq < 2; ++qq) {
-        const int r = grp + qq * 64;
-        const int c = r >> 5, dd = r & 31, i = c * N + d0 + dd;
-        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
-        strata_gr_f16x2 wh[UP_STEPS][4];
+    // Up projection: exact gr_up_fast2_kernel<T, true> 160-CTA 2-pass 2-way-ILP unrolled-T loop with per-32 lo_sc!
 #pragma unroll
-        for (int s = 0; s < UP_STEPS; ++s) {
-            const Bf16x8 wu = unpack8(__ldg(w4 + 8 * s + sl));
-            wh[s][0] = gr_f2h2(wu.a.x, wu.a.y);
-            wh[s][1] = gr_f2h2(wu.a.z, wu.a.w);
-            wh[s][2] = gr_f2h2(wu.b.x, wu.b.y);
-            wh[s][3] = gr_f2h2(wu.b.z, wu.b.w);
+    for (int p = 0; p < 2; ++p) {
+        const int r = grp + 32 * p, c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
+        if (p == 1) {
+            const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) wq[q] = __ldg(w4 + j + 8 * q);
+#pragma unroll
+            for (int mm = 0; mm < TM; ++mm) wq[4 + mm] = __ldg(w4 + 32 + j + 8 * mm);
         }
+        float rv = 0.0f, wn = 0.0f, rsc = 0.0f, bo = 0.0f, ip = 0.0f;
+        if (j < T) {
+            const FusedGrArgs& a = m.a[j];
+            rv = a.R[i];
+            wn = a.w_norm[i];
+            rsc = rsS[j][c];
+            if (apply) { bo = a.bo_prev[d0 + dd]; ip = a.inj_prev[c]; }
+        }
+        float p02[T], p13[T];
+        auto dot8_h = [&](uint4 wv, int off_el, float (&dst)[T], bool add) {
+            const Bf16x8 wu = unpack8(wv);
+            const strata_gr_f16x2 w0 = gr_f2h2(wu.a.x, wu.a.y), w1 = gr_f2h2(wu.a.z, wu.a.w);
+            const strata_gr_f16x2 w2 = gr_f2h2(wu.b.x, wu.b.y), w3 = gr_f2h2(wu.b.z, wu.b.w);
+            const int h2_off = off_el >> 1;
+            const int bl = off_el >> 5;
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                const strata_gr_f16x2* x2 = lo16[k] + h2_off;
+                float a = gr_fdot2(w0, x2[0], 0.0f);
+                a = gr_fdot2(w1, x2[1], a);
+                a = gr_fdot2(w2, x2[2], a);
+                a = gr_fdot2(w3, x2[3], a);
+                const float sc = lo_sc[k][bl];
+                dst[k] = add ? fmaf(a, sc, dst[k]) : (a * sc);
+                if constexpr (T >= 2) __builtin_amdgcn_sched_barrier(0);
+            }
+        };
+        dot8_h(wq[0], j * 8, p02, false);
+        if constexpr (TM >= 1) dot8_h(wq[4], (32 + j) * 8, p02, true);
+        dot8_h(wq[2], (j + 16) * 8, p02, true);
+        dot8_h(wq[1], (j + 8) * 8, p13, false);
+        if constexpr (TM >= 2) dot8_h(wq[5], (40 + j) * 8, p13, true);
+        dot8_h(wq[3], (j + 24) * 8, p13, true);
         float mine = 0.0f;
-#pragma unroll 1
-        for (int k = 0; k < T; ++k) {
-            float acc = 0.0f;
 #pragma unroll
-            for (int s = 0; s < UP_STEPS; ++s) {
-                const int b = 2 * s + (sl >> 2);
-                const int off = 64 * s + 8 * sl;
-                const uint4 x_raw = *reinterpret_cast<const uint4*>(&lo_h[k][off]);
-                const strata_gr_f16x2* xh = reinterpret_cast<const strata_gr_f16x2*>(&x_raw);
-                float d = gr_fdot2(wh[s][0], xh[0], 0.0f);
-                d = gr_fdot2(wh[s][1], xh[1], d);
-                d = gr_fdot2(wh[s][2], xh[2], d);
-                d = gr_fdot2(wh[s][3], xh[3], d);
-                acc = fmaf(d, lo_sc[k][b], acc);
-            }
-            acc += __shfl_xor(acc, 4);
-            acc += __shfl_xor(acc, 2);
-            acc += __shfl_xor(acc, 1);
-            if (sl == k) mine = acc;
+        for (int k = 0; k < T; ++k) {
+            const float s = xor8(p02[k] + p13[k]);
+            if (j == k) mine = s;
         }
-        if (sl < T) {
-            const FusedGrArgs& a = m.a[sl];
-            float rv = a.R[i];
-            if (a.apply) {
-                rv = fmaf(a.bo_prev[d0 + dd], 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC), rv);
-                a.R_out[i] = rv;
+        if (j < T) {
+            float x0 = rv;
+            if (apply) {
+                x0 = fmaf(bo, 2.0f * sigmoidf_(ip / (float) HC), x0);
+                m.a[j].R_out[i] = x0;
             }
-            const float x = rv * a.w_norm[i] * rsS[sl][c];
-            g[sl][c][dd] = x * sigmoidf_(mine);
+            g[j][c][dd] = x0 * wn * rsc * sigmoidf_(mine);
         }
     }
     __syncthreads();
 
-    // Epilogue: 32 columns per half-wave (hw = token k, hl = col 0..31) -> mixed + atomic-free Q8_1!
-    if (hw < T) {
-        float sum = 0.0f;
+    for (int i = t; i < T * UPM_COLS; i += THREADS) {
+        const int k = i / UPM_COLS, col = i - k * UPM_COLS;
+        float s = 0.0f;
 #pragma unroll
-        for (int c = 0; c < HC; ++c) sum += g[hw][c][hl];
-        const float mv = sum / (float) HC;
-        m.a[hw].mixed[d0 + hl] = mv;
-        if (m.a[0].q8_mixed != nullptr) {
-            float amax = fabsf(mv), s = mv;
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o));
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) s += __shfl_xor(s, o);
-            const float d = q8_1_finite(q81_div(amax, 127.0f));
-            const int8_t q = q8_1_quant(mv, d, amax);
-            GrQ81* y = reinterpret_cast<GrQ81*>(m.a[hw].q8_mixed) + (d0 >> 5);
-            y->qs[hl] = q;
-            if (hl == 0) y->ds = q8_1_ds(d, s);
-        }
+        for (int c = 0; c < HC; ++c) s += g[k][c][col];
+        m.a[k].mixed[d0 + col] = s / (float) HC;
     }
+    if (m.a[0].q8_mixed != nullptr && m.a[0].q8_cnt != nullptr) gr_q8_tail(m, d0);
 #else
     (void) m; (void) part; (void) ssg;
 #endif
@@ -4833,9 +4853,9 @@ template <int T>
 void launch_f16_wave_t(const GrMulti& m, float* part, float* ssg, cudaStream_t st, unsigned long long* stamp_buf,
                        int stamp_i0) {
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
-    gr_down_f16_wave_kernel<T><<<dim3(Q8W_RG + 1, Q8W_NKC), Q8W_THREADS, 0, st>>>(m, part, ssg);
+    gr_down_f16_wave_kernel<T><<<dim3(F16F_RG + 1, Q8W_NKC), F16F_THREADS, 0, st>>>(m, part, ssg);
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
-    gr_up_f16_wave_kernel<T><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
+    gr_up_f16_wave_kernel<T><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
 }
 
 int g_gr_split_override = -1;
@@ -5179,9 +5199,6 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     // groups and need no atomic counter buffer (q8_cnt is only used when STRATA_QFUSE_HC_LOCAL=0 or STRATA_HC_REQ8)
 #if !STRATA_GR_FAST_BUILD
     const bool q32_no_cnt = qfuse_hc_local() && a[0].s_down == nullptr;
-#elif defined(STRATA_HIP_GFX906)
-    const bool q32_no_cnt = ((fused_gr_q8_planar_enabled() && a[0].q8_down != nullptr && a[0].q8_up != nullptr) ||
-                             gr_split_mode_active() == 6) && a[0].s_down == nullptr;
 #else
     const bool q32_no_cnt = fused_gr_q8_planar_enabled() && a[0].q8_down != nullptr && a[0].q8_up != nullptr && a[0].s_down == nullptr;
 #endif

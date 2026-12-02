@@ -532,26 +532,28 @@ bool test_pillar2_bitplane_head(cudaStream_t s) {
         CK(cudaFree(d_idx));
     }
 
-    // 5. NaN guard check
+    // 5. NaN guard check (inject an IEEE-754 NaN directly into Q81Block.ds on device)
     {
-        std::vector<float> hx_nan(n_in, 1.0f);
-        hx_nan[77] = std::numeric_limits<float>::quiet_NaN();
+        std::vector<uint8_t> h_nan(native_q8_1_bytes(n_in, 1), 0);
+        // Set block 2's fp16 scale d to quiet NaN (0x7E00)
+        h_nan[2 * 36 + 0] = 0x00u;
+        h_nan[2 * 36 + 1] = 0x7Eu;
         void* dx_nan = nullptr;
-        CK(cudaMalloc(&dx_nan, native_q8_1_bytes(n_in, 1)));
-        make_x_q8_1(hx_nan, n_in, 1, dx_nan, s);
+        CK(cudaMalloc(&dx_nan, h_nan.size()));
+        CK(cudaMemcpy(dx_nan, h_nan.data(), h_nan.size(), cudaMemcpyHostToDevice));
         vhead_bitplane_argmax(bp, dx_nan, 1, d_tok_bp, s, d_nf, kNonfiniteBlocks);
         CK(cudaStreamSynchronize(s));
         uint32_t nf0 = 0;
         CK(cudaMemcpy(&nf0, d_nf, 4, cudaMemcpyDeviceToHost));
         CK(cudaFree(dx_nan));
         if (nf0 == 0u) {
-            std::fprintf(stderr, "FAIL Pillar 2: NaN input was not flagged in out_nonfinite!\n");
+            std::fprintf(stderr, "FAIL Pillar 2: NaN Q8_1 block was not flagged in out_nonfinite!\n");
             return false;
         }
     }
     std::printf("  PASS: Bit-plane LM head exact argmax (incl. tie & NaN guard), full logits, indexed MMVQ, gather_rows: 100%% EXACT!\n");
 
-    // 6. Benchmark vs Q6_PACKED=2 (R=2 and R=4) + argmax_rows_nf!
+    // 6. Benchmark vs Q6_PACKED=2 across all 3 bitplane Stage-1 variants (lds_R2, nol_R2, lds_R4)!
     void* dw_pk_std = nullptr;
     CK(cudaMalloc(&dw_pk_std, h_raw.size()));
     CK(cudaMemcpy(dw_pk_std, h_raw.data(), h_raw.size(), cudaMemcpyHostToDevice));
@@ -562,17 +564,22 @@ bool test_pillar2_bitplane_head(cudaStream_t s) {
             native_q6_k_mmvq(dw_pk_std, dx, d_logits_ref, n_in, n_out, T, s);
             argmax_rows_nf(d_logits_ref, T, n_out, d_arg_scratch, d_tok_ref, d_nf, s);
         });
-        native_q6_k_set_pack_rows(3);
-        const double t_nol2 = bench_us(s, 3, 25, [&] {
-            native_q6_k_mmvq(dw_pk_std, dx, d_logits_ref, n_in, n_out, T, s);
-            argmax_rows_nf(d_logits_ref, T, n_out, d_arg_scratch, d_tok_ref, d_nf, s);
-        });
-        const double t_bp = bench_us(s, 3, 25, [&] {
+        vhead_bitplane_set_gfx906_mode(0);
+        const double t_bp_lr2 = bench_us(s, 3, 25, [&] {
             vhead_bitplane_argmax(bp, dx, T, d_tok_bp, s, d_nf, kNonfiniteBlocks);
         });
-        std::printf("  BENCH LM Head 2560x248320 T=%d: Q6P_ldsR2=%.1f | Q6P_nolR2=%.1f | BITPLANE_nolR2=%.1f us (%.2fx vs ldsR2)\n",
-                    T, t_pk2, t_nol2, t_bp, t_pk2 / t_bp);
+        vhead_bitplane_set_gfx906_mode(1);
+        const double t_bp_nr2 = bench_us(s, 3, 25, [&] {
+            vhead_bitplane_argmax(bp, dx, T, d_tok_bp, s, d_nf, kNonfiniteBlocks);
+        });
+        vhead_bitplane_set_gfx906_mode(2);
+        const double t_bp_lr4 = bench_us(s, 3, 25, [&] {
+            vhead_bitplane_argmax(bp, dx, T, d_tok_bp, s, d_nf, kNonfiniteBlocks);
+        });
+        std::printf("  BENCH LM Head 2560x248320 T=%d: Q6P_ldsR2=%.1f | BP_ldsR2=%.1f (%.2fx) | BP_nolR2=%.1f (%.2fx) | BP_ldsR4=%.1f (%.2fx) us\n",
+                    T, t_pk2, t_bp_lr2, t_pk2 / t_bp_lr2, t_bp_nr2, t_pk2 / t_bp_nr2, t_bp_lr4, t_pk2 / t_bp_lr4);
     }
+    vhead_bitplane_set_gfx906_mode(-1);
 
     native_q6_k_set_pack_rows(2);
     native_q6_k_unpack(dw_pk_std);
@@ -606,6 +613,7 @@ bool test_pillar3_folded_f16_hc(cudaStream_t s) {
     float *dLo = nullptr, *dRs = nullptr, *dIo = nullptr, *dMix = nullptr;
     uint16_t *dWd = nullptr, *dWu = nullptr, *dWi = nullptr;
     uint8_t *dQ8_hc = nullptr, *dQ8_ref = nullptr;
+    unsigned *dQ8_cnt = nullptr;
     const size_t q8_bytes = native_q8_1_bytes(N, MAXT);
 
     CK(cudaMalloc(&dR, hR.size() * 4));
@@ -622,6 +630,8 @@ bool test_pillar3_folded_f16_hc(cudaStream_t s) {
     CK(cudaMalloc(&dWi, hWi.size() * 2));
     CK(cudaMalloc(&dQ8_hc, q8_bytes));
     CK(cudaMalloc(&dQ8_ref, q8_bytes));
+    CK(cudaMalloc(&dQ8_cnt, (size_t) (N / 32) * sizeof(unsigned)));
+    CK(cudaMemset(dQ8_cnt, 0, (size_t) (N / 32) * sizeof(unsigned)));
 
     CK(cudaMemcpy(dBo, hBo.data(), hBo.size() * 4, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dInj, hInj.data(), hInj.size() * 4, cudaMemcpyHostToDevice));
@@ -654,7 +664,7 @@ bool test_pillar3_folded_f16_hc(cudaStream_t s) {
             fa[t].rs = dRs + (size_t) t * HC;
             fa[t].inject_out = dIo + (size_t) t * HC;
             fa[t].mixed = dMix + (size_t) t * N;
-            if (want_q8) fa[t].q8_mixed = dQ8_hc + (size_t) t * (N / 32) * 36;
+            if (want_q8) { fa[t].q8_mixed = dQ8_hc + (size_t) t * (N / 32) * 36; fa[t].q8_cnt = dQ8_cnt; }
         }
         fused_gr_set_split_override(mode);
         const bool rq8 = fused_gr_read_multi(fa, T, dXn, s);
@@ -724,6 +734,7 @@ bool test_pillar3_folded_f16_hc(cudaStream_t s) {
             fa3[t].inject_out = dIo + (size_t) t * HC; fa3[t].mixed = dMix + (size_t) t * N;
             fa6[t] = fa3[t];
             fa6[t].q8_mixed = dQ8_hc + (size_t) t * (N / 32) * 36;
+            fa6[t].q8_cnt = dQ8_cnt;
         }
         CK(cudaMemcpy(dR, hR.data(), (size_t) T * D * 4, cudaMemcpyHostToDevice));
         fused_gr_set_split_override(3);
@@ -733,17 +744,21 @@ bool test_pillar3_folded_f16_hc(cudaStream_t s) {
         });
         CK(cudaMemcpy(dR, hR.data(), (size_t) T * D * 4, cudaMemcpyHostToDevice));
         fused_gr_set_split_override(6);
-        const double t6 = bench_us(s, 5, 60, [&] {
+        const double t6_q = bench_us(s, 5, 60, [&] {
             fused_gr_read_multi(fa6, T, dXn, s);
         });
-        std::printf("  BENCH HC read + Q8_1 T=%d: GR_SPLIT=3+q8=%.1f us | GR_SPLIT=6(fused)=%.1f us (%.2fx, -%.1f us/call)\n",
-                    T, t3, t6, t3 / t6, t3 - t6);
+        const double t6_sep = bench_us(s, 5, 60, [&] {
+            fused_gr_read_multi(fa3, T, dXn, s);
+            native_quantize_q8_1(dMix, dQ8_ref, N, T, s);
+        });
+        std::printf("  BENCH HC read + Q8_1 T=%d: GR3+q8=%.1f | GR6+q8fuse=%.1f (%.2fx, -%.1f us) | GR6+q8sep=%.1f (%.2fx, -%.1f us)\n",
+                    T, t3, t6_q, t3 / t6_q, t3 - t6_q, t6_sep, t3 / t6_sep, t3 - t6_sep);
     }
 
     fused_gr_set_split_override(-1);
     CK(cudaFree(dR)); CK(cudaFree(dBo)); CK(cudaFree(dInj)); CK(cudaFree(dWn)); CK(cudaFree(dXn));
     CK(cudaFree(dLo)); CK(cudaFree(dRs)); CK(cudaFree(dIo)); CK(cudaFree(dMix));
-    CK(cudaFree(dWd)); CK(cudaFree(dWu)); CK(cudaFree(dWi)); CK(cudaFree(dQ8_hc)); CK(cudaFree(dQ8_ref));
+    CK(cudaFree(dWd)); CK(cudaFree(dWu)); CK(cudaFree(dWi)); CK(cudaFree(dQ8_hc)); CK(cudaFree(dQ8_ref)); CK(cudaFree(dQ8_cnt));
     return true;
 }
 

@@ -860,7 +860,131 @@ __global__ void vhead_stage1_gfx906_q6k_kernel(
     }
 }
 
-// Zero-LDS, zero-barrier Stage 1 kernel (R=2 rows/wave64, 4 waves/SIMD = 100% occupancy, X read through L1/L2 cache).
+// High-occupancy K-tiled LDS Stage 1 kernel (R=2 rows/wave64 -> <=60 VGPRs = 4 waves/SIMD = 100% occupancy).
+// Stages TILE_SB=10 superblocks (all 2560 elems = 1 barrier!) for NCOLS<=4 and TILE_SB=6 (2 K-tiles = 3 barriers!) for NCOLS=5..8.
+template <int NCOLS>
+__launch_bounds__(256)
+__global__ void vhead_stage1_gfx906_q6k_ldsr2_kernel(
+    const int* __restrict__ u4_pl, const int8_t* __restrict__ sc_pl, const half* __restrict__ d_pl,
+    const float* __restrict__ rho, const Q81Block* __restrict__ x, const float* __restrict__ x_norm,
+    int n_in, int n_out, int n_tiles, int32_t* __restrict__ d_max_lo, float* __restrict__ d_tile_hi) {
+    constexpr int R = 2;
+    constexpr int TILE_SB = (NCOLS <= 4) ? 10 : 6;
+    constexpr int TILE_Q8 = TILE_SB * 8;
+    __shared__ int sxq[NCOLS][TILE_Q8][8];
+    __shared__ float sxd_h[NCOLS][TILE_Q8];
+    __shared__ float s_xnorm[NCOLS];
+
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 63;
+    const int wave = tid >> 6;
+    const int tile = (int) blockIdx.x * 4 + wave;
+    const int row0 = tile * R;
+    const int nb = n_in >> 8;
+    const int x_stride = n_in >> 5;
+    const int iqs = lane & 31;
+    const int sub_blk = lane >> 5;
+    const int bq8_in_sb = 4 * (iqs >> 4) + ((iqs & 15) >> 3);
+    const int scale_offset = 8 * (iqs >> 4) + ((iqs & 15) >> 2);
+    const int q_lane = iqs & 7;
+
+    if (tid < NCOLS) s_xnorm[tid] = x_norm[tid];
+
+    float tmp[NCOLS][R] = {};
+    for (int kbx0 = 0; kbx0 < nb; kbx0 += TILE_SB) {
+        const int kby0 = kbx0 * 8;
+        const int nb_tile = min(TILE_Q8, x_stride - kby0);
+        const int total_q = NCOLS * nb_tile * 4;
+        for (int idx = tid; idx < total_q; idx += 256) {
+            const int q = idx & 3;
+            const int b = idx >> 2;
+            const int j = b / nb_tile;
+            const int bl = b - j * nb_tile;
+            const Q81Block& bx = x[(size_t) j * x_stride + kby0 + bl];
+            const int* src = reinterpret_cast<const int*>(bx.qs);
+            sxq[j][bl][q] = src[q];
+            sxq[j][bl][q + 4] = src[q + 4];
+            if (q == 0) sxd_h[j][bl] = 0.5f * __low2float(bx.ds);
+        }
+        __syncthreads();
+        if (row0 < n_out) {
+            const int sb_lim = min(TILE_SB, nb - kbx0);
+            for (int sb_step = sub_blk; sb_step < sb_lim; sb_step += 2) {
+                const int kbx = kbx0 + sb_step;
+                const int bq8_off = sb_step * 8 + bq8_in_sb;
+#pragma unroll
+                for (int i = 0; i < R; ++i) {
+                    if (row0 + i < n_out) {
+                        const size_t block = (size_t) (row0 + i) * nb + kbx;
+                        const int vl = __ldg(u4_pl + block * 32 + iqs);
+                        const int v0 = vl & 0x0f0f0f0f;
+                        const int v1 = (vl >> 4) & 0x0f0f0f0f;
+                        const int sc0 = sc_pl[block * 16 + scale_offset];
+                        const int sc1 = sc_pl[block * 16 + scale_offset + 4];
+                        const float d = __half2float(d_pl[block]);
+#pragma unroll
+                        for (int j = 0; j < NCOLS; ++j) {
+                            const int u0 = sxq[j][bq8_off][q_lane];
+                            const int u1 = sxq[j][bq8_off + 2][q_lane];
+                            const int s0 = 61 * STRATA_DP4A(0x01010101, u0, 0);
+                            const int s1 = 61 * STRATA_DP4A(0x01010101, u1, 0);
+                            const int t0 = (STRATA_DP4A(v0, u0, 0) << 3) - s0;
+                            const int t1 = (STRATA_DP4A(v1, u1, 0) << 3) - s1;
+                            float sumf = sxd_h[j][bq8_off] * (float) (t0 * sc0);
+                            sumf = fmaf(sxd_h[j][bq8_off + 2], (float) (t1 * sc1), sumf);
+                            tmp[j][i] = fmaf(d, sumf, tmp[j][i]);
+                            if constexpr (NCOLS >= 4) __builtin_amdgcn_sched_barrier(0);
+                        }
+                        __builtin_amdgcn_sched_barrier(0);
+                    }
+                }
+            }
+        }
+        if (kbx0 + TILE_SB < nb) __syncthreads();
+    }
+    if (tile >= n_tiles) return;
+
+    const float rho0 = rho[row0];
+    const bool has1 = (row0 + 1 < n_out);
+    const float rho1 = has1 ? rho[row0 + 1] : 0.0f;
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        const float xn = s_xnorm[j];
+        float ap0 = tmp[j][0];
+        float ap1 = tmp[j][1];
+#pragma unroll
+        for (int off = 32; off > 0; off >>= 1) {
+            ap0 += __shfl_xor(ap0, off, 64);
+            ap1 += __shfl_xor(ap1, off, 64);
+        }
+        if (lane == 0) {
+            float tile_lo = -1e30f;
+            float tile_hi = -1e38f;
+            if (!isfinite(ap0) || !isfinite(xn)) {
+                tile_hi = INFINITY;
+            } else {
+                const float rad0 = fmaf(rho0, xn, 1e-4f * fmaxf(1.0f, fabsf(ap0)));
+                tile_lo = fmaxf(tile_lo, ap0 - rad0);
+                tile_hi = fmaxf(tile_hi, ap0 + rad0);
+            }
+            if (has1) {
+                if (!isfinite(ap1) || !isfinite(xn)) {
+                    tile_hi = INFINITY;
+                } else {
+                    const float rad1 = fmaf(rho1, xn, 1e-4f * fmaxf(1.0f, fabsf(ap1)));
+                    tile_lo = fmaxf(tile_lo, ap1 - rad1);
+                    tile_hi = fmaxf(tile_hi, ap1 + rad1);
+                }
+            }
+            d_tile_hi[(size_t) j * (size_t) n_tiles + (size_t) tile] = tile_hi;
+            if (isfinite(tile_lo) && tile_lo > ordered_to_float(*reinterpret_cast<volatile int32_t*>(d_max_lo + j))) {
+                atomic_max_float(d_max_lo + j, tile_lo);
+            }
+        }
+    }
+}
+
+// Zero-LDS, zero-barrier Stage 1 kernel (R=2 rows/wave64, X read through L1/L2 cache).
 template <int NCOLS>
 __launch_bounds__(256)
 __global__ void vhead_stage1_gfx906_q6k_nol_kernel(
@@ -1057,23 +1181,30 @@ __global__ void vhead_extract_tokens_gfx906_kernel(
     }
 }
 
-static bool vhead_bp_use_nol() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_VHEAD_BP_LDS");
-        return !(v != nullptr && std::atoi(v) != 0);
+static int g_vhead_bp_mode_override = -1;
+static int vhead_bp_mode() {
+    if (g_vhead_bp_mode_override >= 0) return g_vhead_bp_mode_override;
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_VHEAD_BP_MODE");
+        if (v != nullptr && v[0] != '\0') return std::atoi(v);
+        return 0;   // 0 = lds_R2 (low-barrier 100%-occupancy default), 1 = nol_R2, 2 = lds_R4
     }();
-    return on;
+    return env;
 }
 
 template <int NCOLS>
-void launch_vhead_stage1_gfx906(const BitplaneHeadHandle* h, const Q81Block* xq, int n_tiles, bool use_nol, cudaStream_t s) {
+void launch_vhead_stage1_gfx906(const BitplaneHeadHandle* h, const Q81Block* xq, int n_tiles, int mode, cudaStream_t s) {
     const unsigned grid_s1 = (unsigned) ((n_tiles + 3) / 4);
-    if (use_nol) {
+    if (mode == 1) {
         vhead_stage1_gfx906_q6k_nol_kernel<NCOLS><<<grid_s1, 256, 0, s>>>(
             h->bp_u4, h->bp_sc, h->bp_d, h->rho, xq, h->d_x_norm,
             h->n_in, h->n_out, n_tiles, h->d_max_lo, h->d_tile_hi);
-    } else {
+    } else if (mode == 2) {
         vhead_stage1_gfx906_q6k_kernel<NCOLS><<<grid_s1, 256, 0, s>>>(
+            h->bp_u4, h->bp_sc, h->bp_d, h->rho, xq, h->d_x_norm,
+            h->n_in, h->n_out, n_tiles, h->d_max_lo, h->d_tile_hi);
+    } else {
+        vhead_stage1_gfx906_q6k_ldsr2_kernel<NCOLS><<<grid_s1, 256, 0, s>>>(
             h->bp_u4, h->bp_sc, h->bp_d, h->rho, xq, h->d_x_norm,
             h->n_in, h->n_out, n_tiles, h->d_max_lo, h->d_tile_hi);
     }
@@ -1309,6 +1440,14 @@ size_t vhead_bitplane_bytes(const BitplaneHeadHandle* h) {
     return h ? h->total_bytes : 0;
 }
 
+void vhead_bitplane_set_gfx906_mode(int mode) {
+#if defined(STRATA_HIP_GFX906)
+    g_vhead_bp_mode_override = mode;
+#else
+    (void) mode;
+#endif
+}
+
 bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int32_t* out_tokens, void* stream,
                            uint32_t* out_nonfinite, int nonfinite_stride) {
     if (h == nullptr || x_q8_1 == nullptr || out_tokens == nullptr || T < 1 || T > BitplaneHeadHandle::kMaxT)
@@ -1317,8 +1456,8 @@ bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int
     const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
 #if defined(STRATA_HIP_GFX906)
     if (!h->inplace_q6k) return false;
-    const bool use_nol = vhead_bp_use_nol();
-    const int tile_rows = use_nol ? 2 : 4;
+    const int mode = vhead_bp_mode();
+    const int tile_rows = (mode == 2) ? 4 : 2;
     const int cur_tiles = (h->n_out + tile_rows - 1) / tile_rows;
     for (int t0 = 0; t0 < T; t0 += 8) {
         const int tc = std::min(T - t0, 8);
@@ -1326,14 +1465,14 @@ bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int
         vhead_prep_gfx906_kernel<<<(unsigned) tc, 64, 0, s>>>(
             x_chunk, h->n_in, tc, h->d_x_norm, h->d_max_lo, h->d_best, h->d_nf_flag);
         switch (tc) {
-            case 1: launch_vhead_stage1_gfx906<1>(h, x_chunk, cur_tiles, use_nol, s); break;
-            case 2: launch_vhead_stage1_gfx906<2>(h, x_chunk, cur_tiles, use_nol, s); break;
-            case 3: launch_vhead_stage1_gfx906<3>(h, x_chunk, cur_tiles, use_nol, s); break;
-            case 4: launch_vhead_stage1_gfx906<4>(h, x_chunk, cur_tiles, use_nol, s); break;
-            case 5: launch_vhead_stage1_gfx906<5>(h, x_chunk, cur_tiles, use_nol, s); break;
-            case 6: launch_vhead_stage1_gfx906<6>(h, x_chunk, cur_tiles, use_nol, s); break;
-            case 7: launch_vhead_stage1_gfx906<7>(h, x_chunk, cur_tiles, use_nol, s); break;
-            default: launch_vhead_stage1_gfx906<8>(h, x_chunk, cur_tiles, use_nol, s); break;
+            case 1: launch_vhead_stage1_gfx906<1>(h, x_chunk, cur_tiles, mode, s); break;
+            case 2: launch_vhead_stage1_gfx906<2>(h, x_chunk, cur_tiles, mode, s); break;
+            case 3: launch_vhead_stage1_gfx906<3>(h, x_chunk, cur_tiles, mode, s); break;
+            case 4: launch_vhead_stage1_gfx906<4>(h, x_chunk, cur_tiles, mode, s); break;
+            case 5: launch_vhead_stage1_gfx906<5>(h, x_chunk, cur_tiles, mode, s); break;
+            case 6: launch_vhead_stage1_gfx906<6>(h, x_chunk, cur_tiles, mode, s); break;
+            case 7: launch_vhead_stage1_gfx906<7>(h, x_chunk, cur_tiles, mode, s); break;
+            default: launch_vhead_stage1_gfx906<8>(h, x_chunk, cur_tiles, mode, s); break;
         }
         const dim3 grid_s2(64u, (unsigned) tc);
         vhead_stage2_gfx906_q6k_kernel<<<grid_s2, 256, 0, s>>>(
