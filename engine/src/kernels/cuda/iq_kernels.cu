@@ -6862,7 +6862,7 @@ template<> struct DotG2<22> {
     __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint64_t* __restrict__ grid) {
         return decode(load_raw(vbq, kbx, iqs), grid);
     }
-    __device__ static __forceinline__ float apply_raw_u(const Raw& raw, const uint64_t* __restrict__ grid, const int (&u)[8], float d8) {
+    __device__ static __forceinline__ float2 apply_raw_ds(const Raw& raw, const uint64_t* __restrict__ grid, const int (&u)[8], float d8) {
         const uint32_t qs32 = (uint32_t) raw.qs, sg32 = (uint32_t) raw.signs;
         const int qh = (int) (raw.meta & 0xFFu);
         const int sc = (int) ((raw.meta >> 8) & 0xFFu);
@@ -6891,7 +6891,7 @@ template<> struct DotG2<22> {
         const int ls0 = sc & 0x0F, ls1 = sc >> 4;
         const int sumi = (__mul24(sumi0, ls0) + __mul24(sumi1, ls1) + (sumi0 + sumi1) / 2) / 4;
         const float d = __half2float(__ushort_as_half((uint16_t) (raw.meta >> 16))) * d8;
-        return d * sumi;
+        return make_float2(d, (float) sumi);
     }
     __device__ static __forceinline__ float apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi0 = 0, sumi1 = 0;
@@ -6935,7 +6935,7 @@ template<> struct DotG2<18> {
     __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ grid) {
         return decode(load_raw(vbq, kbx, iqs), grid);
     }
-    __device__ static __forceinline__ float apply_raw_u(const Raw& raw, const uint32_t* __restrict__ grid, const int (&u)[8], float d8) {
+    __device__ static __forceinline__ float2 apply_raw_ds(const Raw& raw, const uint32_t* __restrict__ grid, const int (&u)[8], float d8) {
         const uint32_t q0 = (uint32_t) raw.q3.x, q1 = (uint32_t) raw.q3.y, aux32 = raw.aux32;
         int sumi = 0;
 #pragma unroll
@@ -6953,7 +6953,7 @@ template<> struct DotG2<18> {
         }
         sumi = (__mul24((int) (aux32 >> 28), sumi) + sumi / 2) / 2;
         const float d = raw.dw * d8;
-        return d * sumi;
+        return make_float2(d, (float) sumi);
     }
     __device__ static __forceinline__ float apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi = 0;
@@ -7000,7 +7000,7 @@ template<> struct DotG2<21> {
     __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ grid) {
         return decode(load_raw(vbq, kbx, iqs), grid);
     }
-    __device__ static __forceinline__ float apply_raw_u(const Raw& raw, const uint32_t* __restrict__ grid, const int (&u)[8], float d8) {
+    __device__ static __forceinline__ float2 apply_raw_ds(const Raw& raw, const uint32_t* __restrict__ grid, const int (&u)[8], float d8) {
         const uint32_t q0 = (uint32_t) raw.qs.x, q1 = (uint32_t) raw.qs.y, sg32 = (uint32_t) raw.signs;
         const int qh = (int) (raw.meta & 0xFFu);
         int sumi = 0;
@@ -7019,7 +7019,7 @@ template<> struct DotG2<21> {
         }
         sumi = __mul24(sumi, (int) ((raw.meta >> 8) & 0xFFu));
         const float d = __half2float(__ushort_as_half((uint16_t) (raw.meta >> 16))) * d8;
-        return d * sumi;
+        return make_float2(d, (float) sumi);
     }
     __device__ static __forceinline__ float apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi = 0;
@@ -7056,7 +7056,7 @@ template<> struct DotG2<16> {
     __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint64_t* __restrict__ grid) {
         return decode(load_raw(vbq, kbx, iqs), grid);
     }
-    __device__ static __forceinline__ float apply_raw_u(const Raw& raw, const uint64_t* __restrict__ grid, const int (&u)[8], float d8) {
+    __device__ static __forceinline__ float2 apply_raw_ds(const Raw& raw, const uint64_t* __restrict__ grid, const int (&u)[8], float d8) {
         const uint32_t q2 = (uint32_t) raw.qa.x, aux32 = (uint32_t) raw.qa.y;
         int sumi = 0;
 #pragma unroll
@@ -7072,7 +7072,7 @@ template<> struct DotG2<16> {
         }
         sumi = __mul24(sumi, (int) (aux32 >> 27 | 1u)) / 8;
         const float d = raw.dw * d8;
-        return d * sumi;
+        return make_float2(d, (float) sumi);
     }
     __device__ static __forceinline__ float apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi = 0;
@@ -7106,7 +7106,7 @@ template<> struct DotG2<23> {
     __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* g) {
         return decode(load_raw(vbq, kbx, iqs), g);
     }
-    __device__ static __forceinline__ float apply_raw_u(const Raw& raw, const uint32_t*, const int (&u)[8], float d8) {
+    __device__ static __forceinline__ float2 apply_raw_ds(const Raw& raw, const uint32_t*, const int (&u)[8], float d8) {
         int sumi = 0;
         const int qs[4] = {raw.q0.x, raw.q0.y, raw.q1.x, raw.q1.y};
 #pragma unroll
@@ -7120,7 +7120,7 @@ template<> struct DotG2<23> {
         }
         sumi = __mul24(sumi, raw.ls_m32);
         const float d = raw.dw * d8;
-        return d * sumi;
+        return make_float2(d, (float) sumi);
     }
     __device__ static __forceinline__ float apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi = 0;
@@ -7135,7 +7135,7 @@ template<> struct DotG2<23> {
     }
 };
 template<> struct DotG2<13> {
-    struct W { int vl0, vl1, vh0, vh1; uint32_t a01; float dm_d, dm_m; };
+    struct W { int vl0, vl1, vh0, vh1; uint32_t a01; uint32_t dm32; };
     __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t*) {
         const block_q5_K* b = (const block_q5_K*) vbq + kbx;
         const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
@@ -7153,9 +7153,8 @@ template<> struct DotG2<13> {
         const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
         const uint16_t a0 = (uint16_t) (((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
         const uint16_t a1 = (uint16_t) (((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
-        const float dm_d = get_half_f32_g(&b->dm);
-        const float dm_m = get_half_f32_g(reinterpret_cast<const uint8_t*>(&b->dm) + 2);
-        return W{vl0, vl1, vh0, vh1, (uint32_t) a0 | ((uint32_t) a1 << 16), dm_d, dm_m};
+        const uint32_t dm32 = (uint32_t) get_int_g(&b->dm, 0);
+        return W{vl0, vl1, vh0, vh1, (uint32_t) a0 | ((uint32_t) a1 << 16), dm32};
     }
     __device__ static __forceinline__ float apply_blk(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
         const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
@@ -7183,7 +7182,9 @@ template<> struct DotG2<13> {
         sumf_m += d8_0 * __mul24(dot2_0, m0);
         sumf_d += d8_1 * __mul24(dot1_1, sc1);
         sumf_m += d8_1 * __mul24(dot2_1, m1);
-        return r.dm_d * sumf_d - r.dm_m * sumf_m;
+        const float dm_d = __half2float(__ushort_as_half((uint16_t) (r.dm32 & 0xFFFFu)));
+        const float dm_m = __half2float(__ushort_as_half((uint16_t) (r.dm32 >> 16)));
+        return dm_d * sumf_d - dm_m * sumf_m;
     }
 };
 
@@ -7446,8 +7447,10 @@ __global__ void __launch_bounds__(256) native_gu_fused16_kernel(const unsigned l
                         const int4 xa = sxq_lo[k];
                         const int4 xb4 = sxq_hi[k];
                         const int u[8] = {xa.x, xa.y, xa.z, xa.w, xb4.x, xb4.y, xb4.z, xb4.w};
-                        const float dotv = D::apply_raw_u(raw, sgrid, u, sxd[k]);
-                        if ((k & 16) != 0) so0 += dotv; else se0 += dotv;
+                        const float2 ds = D::apply_raw_ds(raw, sgrid, u, sxd[k]);
+                        // Match mode 7 / cn>=2 exact v_fmac_f32 contraction (0 bitwise diffs).
+                        if ((k & 16) != 0) so0 = fmaf(ds.x, ds.y, so0);
+                        else               se0 = fmaf(ds.x, ds.y, se0);
                     }
                 }
                 float a = __fadd_rn(se0, so0);

@@ -3512,6 +3512,14 @@ void wave_launch_indexed_n(const void* weights, const int32_t* row_idx, const vo
     if constexpr (WaveOpt<F>::ok) {
         const int mode = wave_opt_mode();
         if (mode > 0) {
+            if constexpr (std::is_same_v<F, Q6KTraits> && NCOLS == 1) {
+                const std::size_t xbytes = std::size_t(n_in / Q8K) * sizeof(Q81Block);
+                if (xbytes <= 10240u) {
+                    const unsigned nb = unsigned((std::size_t(n_out) + 3u) / 4u);
+                    native_mmvq_wave_tiled_kernel<F, 1, 1, true, true><<<nb, 256, xbytes, s>>>(w, x, y, n_in, n_out, row_idx);
+                    return;
+                }
+            }
             if (mode == 2 || mode == 5 || mode == 7 || mode == 8 || mode == 9) {
                 const unsigned nb = unsigned((std::size_t(n_out) + 7u) / 8u);
                 native_mmvq_wave_ktiled_kernel<F, NCOLS, 2, true><<<nb, 256, 0, s>>>(w, x, y, n_in, n_out, row_idx);
@@ -3743,6 +3751,26 @@ __global__ void native_q8_0_packed_wave_kernel(const int8_t* __restrict__ qs, co
     const int sub_blk = lane >> 2;
     const int qpair = lane & 3;
     float tmp[NCOLS][R] = {};
+    if constexpr (NCOLS == 1) {
+        if (row0 >= n_out) return;
+        for (int kbx = sub_blk; kbx < nb; kbx += BPIW) {
+            const Q81Block& bx = x[kbx];
+            const int2 u = reinterpret_cast<const int2*>(bx.qs)[qpair];
+            const float d1 = __low2float(bx.ds);
+#pragma unroll
+            for (int i = 0; i < R; ++i) {
+                if (row0 + i < n_out) {
+                    const std::size_t block = std::size_t(row0 + i) * nb + kbx;
+                    const int2 wv = reinterpret_cast<const int2*>(qs + block * 32)[qpair];
+                    const float d0 = __half2float(dpl[block]);
+                    int sumi = 0;
+                    sumi = STRATA_DP4A(wv.x, u.x, sumi);
+                    sumi = STRATA_DP4A(wv.y, u.y, sumi);
+                    tmp[0][i] += d0 * d1 * float(sumi);
+                }
+            }
+        }
+    } else {
     for (int kbx0 = 0; kbx0 < nb; kbx0 += BPIW) {
         const int nb_tile = min(BPIW, nb - kbx0);
 #pragma unroll 1
@@ -3825,6 +3853,7 @@ __global__ void native_q8_0_packed_wave_kernel(const int8_t* __restrict__ qs, co
             }
         }
         __syncthreads();
+    }
     }
     if (row0 >= n_out) return;
 #pragma unroll
