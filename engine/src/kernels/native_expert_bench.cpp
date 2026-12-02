@@ -189,10 +189,11 @@ int main(int argc, char** argv) {
         run(mode, 0);
         cudaMemcpyAsync(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost, s);
         if (cudaStreamSynchronize(s) != cudaSuccess) { std::printf("layer %d: CUDA error\n", l); return 1; }
-        size_t ndiff = 0;
+        size_t ndiff = 0, first_i = 0;
         double worst = 0;
         for (size_t i = 0; i < ref.size(); ++i)
             if (std::memcmp(&ref[i], &got[i], 4) != 0) {
+                if (ndiff == 0) first_i = i;
                 ++ndiff;
                 worst = std::fmax(worst, std::fabs((double) ref[i] - got[i]) / (std::fabs((double) ref[i]) + 1e-6));
             }
@@ -221,7 +222,8 @@ int main(int argc, char** argv) {
                     mode, us[1][0], us[1][1], gu_b / us[1][1] / 1e3, us[1][2], d_b / us[1][2] / 1e3,
                     ndiff ? "DIFFERS" : "bitwise equal");
         if (ndiff) {
-            std::printf("          %zu of %zu outputs differ, worst rel %.2e\n", ndiff, ref.size(), worst);
+            std::printf("          %zu of %zu outputs differ, worst rel %.2e (first at e=%zu row=%zu ref=%.6g got=%.6g)\n",
+                        ndiff, ref.size(), worst, first_i / (size_t) H, first_i % (size_t) H, ref[first_i], got[first_i]);
             ++failures;
         }
         K::native_expert_set_mode(-1, 0);

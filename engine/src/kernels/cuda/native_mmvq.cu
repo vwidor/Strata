@@ -3045,7 +3045,7 @@ constexpr int wave_log2_pow2(int v) { return v == 16 ? 4 : (v == 32 ? 5 : (v == 
 
 template<typename F, int NCOLS, int R, bool INDEXED = false>
 #if defined(STRATA_HIP_GFX906)
-__launch_bounds__(256, (R <= 2 && (NCOLS <= 6 || std::is_same_v<F, Q6KTraits> || std::is_same_v<F, SmallTraits<Q80Block, 8>>)) ? 4 : (R <= 2 ? 3 : 2))
+__launch_bounds__(256, (R <= 2 && (std::is_same_v<F, Q6KTraits> || std::is_same_v<F, SmallTraits<Q80Block, 8>> || NCOLS <= 4)) ? 4 : (R <= 2 ? 3 : 2))
 #else
 __launch_bounds__(256)
 #endif
@@ -3430,12 +3430,14 @@ void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, 
                     return;
                 }
             } else if (mode == 2 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 9) {
-                // Default gfx906 path (mode == 5): zero-div, zero-bank-conflict, SHARE_X <=64-VGPR K-tiled wave64
-                // across Q6_K, Q4_K, Q5_K, IQ4_XS, and Q8_0 (and R=4 / R=1 diagnostics via mode == 8 / 9).
+                // Default gfx906 path (mode == 5): measured fastest bitwise-exact wave64 kernel per (format, NCOLS):
+                // - Q6_K / Q8_0: ktiled R=2 for NCOLS >= 2 (1.31-2.26x); R=1 LDS / no-LDS at NCOLS == 1.
+                // - Q4_K / Q5_K: R=1 no-LDS for NCOLS <= 4, ktiled R=2 for NCOLS >= 5 (zero spills at 3 waves/SIMD).
+                // - IQ4_XS: R=1 no-LDS for NCOLS <= 2, ktiled R=2 for NCOLS >= 3 (1.11-1.24x, zero spills).
                 const bool auto_ktiled = (mode != 2 && mode != 4 && mode != 5) ||
-                    (is_q6k || is_q80 ||
+                    (((is_q6k || is_q80) && (mode != 5 || NCOLS >= 2)) ||
                      (mode == 4 && is_q5k && NCOLS >= 3) ||
-                     (mode == 5 && (is_q4k || is_q5k || (is_iq4xs && NCOLS >= 3))));
+                     (mode == 5 && (((is_q4k || is_q5k) && NCOLS >= 5) || (is_iq4xs && NCOLS >= 3))));
                 if constexpr (NCOLS <= 8) {
                     if (auto_ktiled) {
                         const int r_pick = (mode == 9) ? 1 : (mode == 8) ? 4 : 2;
@@ -3452,9 +3454,9 @@ void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, 
                         return;
                     }
                 }
-                // Fallback for mode == 2 / 4 / 5 where wave_tiled / wave_r1 is measured faster (T=1..2).
+                // Fallback for mode == 2 / 4 / 5 where wave_tiled / wave_r1 is measured faster (T=1..2 / Q4_K T<=4).
                 if constexpr (NCOLS <= 4) {
-                    if (is_q80 || is_iq4nl) {
+                    if ((is_q80 && NCOLS >= 2) || is_iq4nl) {
                         go_r1(xbytes <= 20480u);
                     } else if (is_q6k && NCOLS <= 3 && xbytes <= 10240u) {
                         go_r1(true);
@@ -3842,10 +3844,7 @@ void q8_packed_launch(const Q8Packed& w, const Q81Block* x, float* y, cudaStream
 #if defined(STRATA_HIP_GFX906)
     if (!g_wave_off && NCOLS <= 8) {
         if constexpr (NCOLS <= 8) {
-            if (w.n_out >= 1024 && NCOLS <= 2) {
-                const unsigned nb = unsigned((std::size_t(w.n_out) + 15u) / 16u);
-                native_q8_0_packed_wave_kernel<NCOLS, 4><<<nb, 256, 0, s>>>(w.qs, w.d, x, y, w.n_in, w.n_out);
-            } else if (w.n_out >= 1024) {
+            if (w.n_out >= 1024 && NCOLS >= 2) {
                 const unsigned nb = unsigned((std::size_t(w.n_out) + 7u) / 8u);
                 native_q8_0_packed_wave_kernel<NCOLS, 2><<<nb, 256, 0, s>>>(w.qs, w.d, x, y, w.n_in, w.n_out);
             } else {

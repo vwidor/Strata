@@ -4620,11 +4620,15 @@ __global__ void __launch_bounds__(THREADS) gr_norm_split_f16_kernel(GrMulti m, u
         if (ok[j]) {
             const int i = t * 4 + (k0 + j) * THREADS * 4;
             // Match gr_norm_fast_kernel's exact (r * g) * rs FP32 rounding order (0 bitwise diffs vs GR_SPLIT=3)
-            // while still normalizing |r|~1e5 to O(1) in FP32 before FP16 conversion.
-            const float x0 = (r[j].x * g[j].x) * rs;
-            const float x1 = (r[j].y * g[j].y) * rs;
-            const float x2 = (r[j].z * g[j].z) * rs;
-            const float x3 = (r[j].w * g[j].w) * rs;
+            // while still normalizing |r|~1e5 to O(1) in FP32 before FP16 conversion. Prevent Clang from fusing
+            // (* rs) + (_Float16) cast into single-rounded v_fma_mixlo_f16/v_fma_mixhi_f16.
+            float x0 = __fmul_rn(r[j].x * g[j].x, rs);
+            float x1 = __fmul_rn(r[j].y * g[j].y, rs);
+            float x2 = __fmul_rn(r[j].z * g[j].z, rs);
+            float x3 = __fmul_rn(r[j].w * g[j].w, rs);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+            asm volatile("" : "+v"(x0), "+v"(x1), "+v"(x2), "+v"(x3));
+#endif
             dst[i / 2 + 0] = gr_f2h2(x0, x1);
             dst[i / 2 + 1] = gr_f2h2(x2, x3);
         }
