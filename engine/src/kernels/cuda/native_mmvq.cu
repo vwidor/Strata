@@ -3103,39 +3103,40 @@ __global__ void native_mmvq_wave_ktiled_kernel(const typename F::Block* __restri
                     wv[i] = WO::wload(w + std::size_t(wrow) * blocks_per_row + kbx, kqs);
                 }
             }
-            // Prevent LLVM LICM from hoisting NCOLS*3 per-token LDS base addresses out of kbx0 (~30 VGPRs saved!).
-            int lds_z = 0;
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
-            asm volatile("" : "+v"(lds_z));
-#endif
             constexpr bool PIPE_X = WO::kPipeX && (R <= 2) && (NCOLS >= 2) && (NCOLS <= 4);
             if constexpr (PIPE_X) {
-                typename WO::X xv_cur = WO::xload_lds(sxq[lds_z], sxd[lds_z], D8_ONLY ? nullptr : sxs[lds_z],
-                                                      HAS_DOT2 ? sdot2[lds_z] : nullptr, sub_blk, kqs);
+                typename WO::X xv_cur = WO::xload_lds(sxq[0], sxd[0], D8_ONLY ? nullptr : sxs[0],
+                                                      HAS_DOT2 ? sdot2[0] : nullptr, sub_blk, kqs);
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j) {
                     typename WO::X xv_nxt;
                     if (j + 1 < NCOLS) {
-                        xv_nxt = WO::xload_lds(sxq[j + 1 + lds_z], sxd[j + 1 + lds_z], D8_ONLY ? nullptr : sxs[j + 1 + lds_z],
-                                               HAS_DOT2 ? sdot2[j + 1 + lds_z] : nullptr, sub_blk, kqs);
+                        xv_nxt = WO::xload_lds(sxq[j + 1], sxd[j + 1], D8_ONLY ? nullptr : sxs[j + 1],
+                                               HAS_DOT2 ? sdot2[j + 1] : nullptr, sub_blk, kqs);
                     }
 #pragma unroll
                     for (int i = 0; i < R; ++i) {
                         if (row0 + i < n_out) tmp[j][i] += WO::dot(wv[i], xv_cur);
                     }
                     if (j + 1 < NCOLS) xv_cur = xv_nxt;
-                    if constexpr (NCOLS >= 4) __builtin_amdgcn_sched_barrier(0);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+#pragma unroll
+                    for (int i = 0; i < R; ++i) asm volatile("" : "+v"(tmp[j][i]) :: "memory");
+#endif
                 }
             } else {
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j) {
-                    const typename WO::X xv = WO::xload_lds(sxq[j + lds_z], sxd[j + lds_z], D8_ONLY ? nullptr : sxs[j + lds_z],
-                                                            HAS_DOT2 ? sdot2[j + lds_z] : nullptr, sub_blk, kqs);
+                    const typename WO::X xv = WO::xload_lds(sxq[j], sxd[j], D8_ONLY ? nullptr : sxs[j],
+                                                            HAS_DOT2 ? sdot2[j] : nullptr, sub_blk, kqs);
 #pragma unroll
                     for (int i = 0; i < R; ++i) {
                         if (row0 + i < n_out) tmp[j][i] += WO::dot(wv[i], xv);
                     }
-                    if constexpr (NCOLS >= 3) __builtin_amdgcn_sched_barrier(0);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+#pragma unroll
+                    for (int i = 0; i < R; ++i) asm volatile("" : "+v"(tmp[j][i]) :: "memory");
+#endif
                 }
             }
         }
@@ -3751,21 +3752,17 @@ __global__ void native_q8_0_packed_wave_kernel(const int8_t* __restrict__ qs, co
                     d0[i] = __half2float(dpl[block]);
                 }
             }
-            int lds_z = 0;
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
-            asm volatile("" : "+v"(lds_z));
-#endif
             constexpr bool PIPE_X = (R <= 2 && NCOLS <= 6 && NCOLS >= 2);
             if constexpr (PIPE_X) {
-                int2 u_cur = reinterpret_cast<const int2*>(sxq[lds_z][sub_blk])[qpair];
-                float d_cur = sxd[lds_z][sub_blk];
+                int2 u_cur = reinterpret_cast<const int2*>(sxq[0][sub_blk])[qpair];
+                float d_cur = sxd[0][sub_blk];
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j) {
                     int2 u_nxt{};
                     float d_nxt = 0.0f;
                     if (j + 1 < NCOLS) {
-                        u_nxt = reinterpret_cast<const int2*>(sxq[j + 1 + lds_z][sub_blk])[qpair];
-                        d_nxt = sxd[j + 1 + lds_z][sub_blk];
+                        u_nxt = reinterpret_cast<const int2*>(sxq[j + 1][sub_blk])[qpair];
+                        d_nxt = sxd[j + 1][sub_blk];
                     }
 #pragma unroll
                     for (int i = 0; i < R; ++i) {
@@ -3777,13 +3774,16 @@ __global__ void native_q8_0_packed_wave_kernel(const int8_t* __restrict__ qs, co
                         }
                     }
                     if (j + 1 < NCOLS) { u_cur = u_nxt; d_cur = d_nxt; }
-                    if constexpr (NCOLS >= 4) __builtin_amdgcn_sched_barrier(0);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+#pragma unroll
+                    for (int i = 0; i < R; ++i) asm volatile("" : "+v"(tmp[j][i]) :: "memory");
+#endif
                 }
             } else {
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j) {
-                    const int2 u = reinterpret_cast<const int2*>(sxq[j + lds_z][sub_blk])[qpair];
-                    const float d1 = sxd[j + lds_z][sub_blk];
+                    const int2 u = reinterpret_cast<const int2*>(sxq[j][sub_blk])[qpair];
+                    const float d1 = sxd[j][sub_blk];
 #pragma unroll
                     for (int i = 0; i < R; ++i) {
                         if (row0 + i < n_out) {
@@ -3793,7 +3793,10 @@ __global__ void native_q8_0_packed_wave_kernel(const int8_t* __restrict__ qs, co
                             tmp[j][i] += d0[i] * d1 * float(sumi);
                         }
                     }
-                    if constexpr (NCOLS >= 4) __builtin_amdgcn_sched_barrier(0);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+#pragma unroll
+                    for (int i = 0; i < R; ++i) asm volatile("" : "+v"(tmp[j][i]) :: "memory");
+#endif
                 }
             }
         }
@@ -4275,25 +4278,21 @@ __global__ void native_q6_k_packed_wave_kernel(const int* __restrict__ ql, const
                     }
                 }
             }
-            int lds_z = 0;
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
-            asm volatile("" : "+v"(lds_z));
-#endif
             constexpr bool PIPE_X = (R <= 2 && NCOLS <= 4 && NCOLS >= 2);
             if constexpr (PIPE_X) {
-                int u0_c = sxq[lds_z][sbl0 * 8 + q_lane];
-                int u1_c = sxq[lds_z][(sbl0 + 4) * 8 + q_lane];
-                float d0_c = sxd[lds_z][bq8_offset];
-                float d1_c = sxd[lds_z][bq8_offset + 2];
+                int u0_c = sxq[0][sbl0 * 8 + q_lane];
+                int u1_c = sxq[0][(sbl0 + 4) * 8 + q_lane];
+                float d0_c = sxd[0][bq8_offset];
+                float d1_c = sxd[0][bq8_offset + 2];
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j) {
                     int u0_n = 0, u1_n = 0;
                     float d0_n = 0.0f, d1_n = 0.0f;
                     if (j + 1 < NCOLS) {
-                        u0_n = sxq[j + 1 + lds_z][sbl0 * 8 + q_lane];
-                        u1_n = sxq[j + 1 + lds_z][(sbl0 + 4) * 8 + q_lane];
-                        d0_n = sxd[j + 1 + lds_z][bq8_offset];
-                        d1_n = sxd[j + 1 + lds_z][bq8_offset + 2];
+                        u0_n = sxq[j + 1][sbl0 * 8 + q_lane];
+                        u1_n = sxq[j + 1][(sbl0 + 4) * 8 + q_lane];
+                        d0_n = sxd[j + 1][bq8_offset];
+                        d1_n = sxd[j + 1][bq8_offset + 2];
                     }
 #pragma unroll
                     for (int i = 0; i < R; ++i) {
@@ -4305,15 +4304,18 @@ __global__ void native_q6_k_packed_wave_kernel(const int* __restrict__ ql, const
                         }
                     }
                     if (j + 1 < NCOLS) { u0_c = u0_n; u1_c = u1_n; d0_c = d0_n; d1_c = d1_n; }
-                    if constexpr (NCOLS >= 4) __builtin_amdgcn_sched_barrier(0);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+#pragma unroll
+                    for (int i = 0; i < R; ++i) asm volatile("" : "+v"(tmp[j][i]) :: "memory");
+#endif
                 }
             } else {
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j) {
-                    const int u0 = sxq[j + lds_z][sbl0 * 8 + q_lane];
-                    const int u1 = sxq[j + lds_z][(sbl0 + 4) * 8 + q_lane];
-                    const float d8_0 = sxd[j + lds_z][bq8_offset];
-                    const float d8_1 = sxd[j + lds_z][bq8_offset + 2];
+                    const int u0 = sxq[j][sbl0 * 8 + q_lane];
+                    const int u1 = sxq[j][(sbl0 + 4) * 8 + q_lane];
+                    const float d8_0 = sxd[j][bq8_offset];
+                    const float d8_1 = sxd[j][bq8_offset + 2];
 #pragma unroll
                     for (int i = 0; i < R; ++i) {
                         if (row0 + i < n_out) {
@@ -4323,7 +4325,10 @@ __global__ void native_q6_k_packed_wave_kernel(const int* __restrict__ ql, const
                             tmp[j][i] += dw[i] * sumf;
                         }
                     }
-                    if constexpr (NCOLS >= 3) __builtin_amdgcn_sched_barrier(0);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+#pragma unroll
+                    for (int i = 0; i < R; ++i) asm volatile("" : "+v"(tmp[j][i]) :: "memory");
+#endif
                 }
             }
         }

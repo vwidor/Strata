@@ -4636,7 +4636,7 @@ __global__ void __launch_bounds__(THREADS) gr_norm_split_f16_kernel(GrMulti m, u
 
 template <int T, bool W_F16 = false>
 #if defined(STRATA_HIP_GFX906)
-__global__ void __launch_bounds__(GS_WAVES * 64, (T <= 6) ? 4 : 3) gr_down_f16_wave_kernel(GrMulti m, const uint32_t* __restrict__ xn_h_raw) {
+__global__ void __launch_bounds__(GS_WAVES * 64, 4) gr_down_f16_wave_kernel(GrMulti m, const uint32_t* __restrict__ xn_h_raw) {
 #else
 __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_f16_wave_kernel(GrMulti m, const uint32_t* __restrict__ xn_h_raw) {
 #endif
@@ -4685,7 +4685,7 @@ __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_f16_wave_kernel(GrMulti
                 a = gr_fdot2(w2, x2[2], a);
                 a = gr_fdot2(w3, x2[3], a);
                 acc[k] += a;
-                if constexpr (T >= 6) __builtin_amdgcn_sched_barrier(0);
+                asm volatile("" : "+v"(acc[k]) :: "memory");
             }
         }
 #pragma unroll
@@ -4732,7 +4732,7 @@ __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_f16_wave_kernel(GrMulti
                 a = gr_fdot2(w2, x2[2], a);
                 a = gr_fdot2(w3, x2[3], a);
                 acc[k] += a;
-                if constexpr (T >= 6) __builtin_amdgcn_sched_barrier(0);
+                asm volatile("" : "+v"(acc[k]) :: "memory");
             }
         }
 #pragma unroll
@@ -4776,7 +4776,7 @@ __global__ void gr_down_finish2_f16_kernel(GrMulti m, uint16_t* __restrict__ lo1
 
 template <int T, bool W_F16 = false>
 #if defined(STRATA_HIP_GFX906)
-__global__ void __launch_bounds__(THREADS, (T <= 6) ? 4 : 3) gr_up_f16_wave_kernel(GrMulti m, const uint32_t* __restrict__ lo16_in_raw) {
+__global__ void __launch_bounds__(THREADS, 4) gr_up_f16_wave_kernel(GrMulti m, const uint32_t* __restrict__ lo16_in_raw) {
 #else
 __global__ void __launch_bounds__(THREADS) gr_up_f16_wave_kernel(GrMulti m, const uint32_t* __restrict__ lo16_in_raw) {
 #endif
@@ -4841,7 +4841,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_f16_wave_kernel(GrMulti m, cons
                 a = gr_fdot2(w2, x2[2], a);
                 a = gr_fdot2(w3, x2[3], a);
                 dst[k] = add ? dst[k] + a : a;
-                if constexpr (T >= 2) __builtin_amdgcn_sched_barrier(0);
+                asm volatile("" : "+v"(dst[k]) :: "memory");
             }
         };
         dot8_h(wq[0], j * 8, p02, false);

@@ -6856,6 +6856,30 @@ template<> struct DotG2<22> {
     __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint64_t* __restrict__ grid) {
         return decode(load_raw(vbq, kbx, iqs), grid);
     }
+    __device__ static __forceinline__ float apply_raw_u(const Raw& raw, const uint64_t* __restrict__ grid, const int (&u)[8], float d8) {
+        const uint32_t qs32 = (uint32_t) raw.qs, sg32 = (uint32_t) raw.signs;
+        const int qh = raw.qh;
+        int sumi0 = 0, sumi1 = 0;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const uint32_t q_byte = (qs32 >> (4 * l0)) & 0xFFu;
+            const int* grid_pos = (const int*) (grid + (q_byte | ((qh << (8 - l0)) & 0x300)));
+            const uint32_t sg = (sg32 >> (4 * l0)) & 0xFFu;
+            const int g0 = apply_nib_sign(grid_pos[0], sg);
+            const int g1 = apply_nib_sign(grid_pos[1], sg >> 4);
+            if (l0 < 4) {
+                sumi0 = ggml_cuda_dp4a(g0, u[l0 + 0], sumi0);
+                sumi0 = ggml_cuda_dp4a(g1, u[l0 + 1], sumi0);
+            } else {
+                sumi1 = ggml_cuda_dp4a(g0, u[l0 + 0], sumi1);
+                sumi1 = ggml_cuda_dp4a(g1, u[l0 + 1], sumi1);
+            }
+        }
+        const int ls0 = raw.sc & 0x0F, ls1 = raw.sc >> 4;
+        const int sumi = (__mul24(sumi0, ls0) + __mul24(sumi1, ls1) + (sumi0 + sumi1) / 2) / 4;
+        const float d = raw.dw * d8;
+        return d * sumi;
+    }
     __device__ static __forceinline__ float apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi0 = 0, sumi1 = 0;
 #pragma unroll
@@ -6894,6 +6918,23 @@ template<> struct DotG2<18> {
     }
     __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ grid) {
         return decode(load_raw(vbq, kbx, iqs), grid);
+    }
+    __device__ static __forceinline__ float apply_raw_u(const Raw& raw, const uint32_t* __restrict__ grid, const int (&u)[8], float d8) {
+        const uint32_t q0 = (uint32_t) raw.q3.x, q1 = (uint32_t) raw.q3.y, aux32 = raw.aux32;
+        int sumi = 0;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const uint32_t qw = (l0 < 4) ? q0 : q1;
+            const int sh = 8 * (l0 & 3);
+            const int2 grid_pos = make_int2(grid[(qw >> sh) & 0xFFu], grid[(qw >> (sh + 8)) & 0xFFu]);
+            const uint32_t v = (aux32 >> (7 * l0 / 2)) & 0x7Fu;
+            const uint32_t sg = v | ((__popc(v) & 1u) << 7);
+            sumi = ggml_cuda_dp4a(apply_nib_sign(grid_pos.x, sg), u[l0 + 0], sumi);
+            sumi = ggml_cuda_dp4a(apply_nib_sign(grid_pos.y, sg >> 4), u[l0 + 1], sumi);
+        }
+        sumi = (__mul24((int) (aux32 >> 28), sumi) + sumi / 2) / 2;
+        const float d = raw.dw * d8;
+        return d * sumi;
     }
     __device__ static __forceinline__ float apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi = 0;
@@ -6935,6 +6976,24 @@ template<> struct DotG2<21> {
     __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ grid) {
         return decode(load_raw(vbq, kbx, iqs), grid);
     }
+    __device__ static __forceinline__ float apply_raw_u(const Raw& raw, const uint32_t* __restrict__ grid, const int (&u)[8], float d8) {
+        const uint32_t q0 = (uint32_t) raw.qs.x, q1 = (uint32_t) raw.qs.y, sg32 = (uint32_t) raw.signs;
+        const int qh = raw.qh;
+        int sumi = 0;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const uint32_t qw = (l0 < 4) ? q0 : q1;
+            const int sh = 8 * (l0 & 3);
+            const int2 grid_pos = make_int2(grid[((qw >> sh) & 0xFFu) | ((qh << (8 - l0)) & 0x100)],
+                                            grid[((qw >> (sh + 8)) & 0xFFu) | ((qh << (7 - l0)) & 0x100)]);
+            const uint32_t sg = (sg32 >> (4 * l0)) & 0xFFu;
+            sumi = ggml_cuda_dp4a(apply_nib_sign(grid_pos.x, sg), u[l0 + 0], sumi);
+            sumi = ggml_cuda_dp4a(apply_nib_sign(grid_pos.y, sg >> 4), u[l0 + 1], sumi);
+        }
+        sumi = __mul24(sumi, raw.ls);
+        const float d = raw.dw * d8;
+        return d * sumi;
+    }
     __device__ static __forceinline__ float apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi = 0;
 #pragma unroll
@@ -6970,6 +7029,21 @@ template<> struct DotG2<16> {
     __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint64_t* __restrict__ grid) {
         return decode(load_raw(vbq, kbx, iqs), grid);
     }
+    __device__ static __forceinline__ float apply_raw_u(const Raw& raw, const uint64_t* __restrict__ grid, const int (&u)[8], float d8) {
+        const uint32_t q2 = (uint32_t) raw.qa.x, aux32 = (uint32_t) raw.qa.y;
+        int sumi = 0;
+#pragma unroll
+        for (int k0 = 0; k0 < 8; k0 += 2) {
+            const uint2 grid_pos = *(const uint2*) (grid + ((q2 >> (4 * k0)) & 0xFFu));
+            const uint32_t v = (aux32 >> (7 * k0 / 2)) & 0x7Fu;
+            const uint32_t sg = v | ((__popc(v) & 1u) << 7);
+            sumi = ggml_cuda_dp4a(apply_nib_sign((int) grid_pos.x, sg), u[k0 + 0], sumi);
+            sumi = ggml_cuda_dp4a(apply_nib_sign((int) grid_pos.y, sg >> 4), u[k0 + 1], sumi);
+        }
+        sumi = __mul24(sumi, (int) (aux32 >> 27 | 1u)) / 8;
+        const float d = raw.dw * d8;
+        return d * sumi;
+    }
     __device__ static __forceinline__ float apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi = 0;
 #pragma unroll
@@ -7001,6 +7075,19 @@ template<> struct DotG2<23> {
     }
     __device__ static __forceinline__ W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* g) {
         return decode(load_raw(vbq, kbx, iqs), g);
+    }
+    __device__ static __forceinline__ float apply_raw_u(const Raw& raw, const uint32_t*, const int (&u)[8], float d8) {
+        int sumi = 0;
+        const int qs[4] = {raw.q0.x, raw.q0.y, raw.q1.x, raw.q1.y};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int2 v = get_int_from_table_16(qs[j], kvalues_iq4nl);
+            sumi = ggml_cuda_dp4a(v.x, u[j], sumi);
+            sumi = ggml_cuda_dp4a(v.y, u[j + 4], sumi);
+        }
+        sumi = __mul24(sumi, raw.ls_m32);
+        const float d = raw.dw * d8;
+        return d * sumi;
     }
     __device__ static __forceinline__ float apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi = 0;
@@ -7282,11 +7369,10 @@ __global__ void __launch_bounds__(256) native_gu_fused16_kernel(const unsigned l
                         typename D::Raw raw_nxt;
                         const int kn = k + 16;
                         if (kn < total_k) raw_nxt = D::load_raw(w0, kn / F::ipb, F::step * (kn % F::ipb));
-                        const typename D::W wv = D::decode(raw_cur, sgrid);
                         const int4 xa = sxq_lo[k];
                         const int4 xb4 = sxq_hi[k];
                         const int u[8] = {xa.x, xa.y, xa.z, xa.w, xb4.x, xb4.y, xb4.z, xb4.w};
-                        const float dotv = D::apply_u(wv, u, sxd[k]);
+                        const float dotv = D::apply_raw_u(raw_cur, sgrid, u, sxd[k]);
                         if ((k & 16) != 0) so0 += dotv; else se0 += dotv;
                         if (kn < total_k) raw_cur = raw_nxt;
                     }
@@ -7317,14 +7403,11 @@ __global__ void __launch_bounds__(256) native_gu_fused16_kernel(const unsigned l
                             for (int j = 0; j < cn; ++j) se[j] += D::apply_blk(wv, sx + (size_t) j * xb + kbx * 8, iqs);
                         }
                     }
-                } else if (sub_lane < total_k) {
-                    typename D::Raw raw_cur = D::load_raw(w0, sub_lane / F::ipb, F::step * (sub_lane % F::ipb));
+                } else {
 #pragma unroll 1
                     for (int k = sub_lane; k < total_k; k += 16) {
-                        typename D::Raw raw_nxt;
-                        const int kn = k + 16;
-                        if (kn < total_k) raw_nxt = D::load_raw(w0, kn / F::ipb, F::step * (kn % F::ipb));
-                        const typename D::W wv = D::decode(raw_cur, sgrid);
+                        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                        const typename D::W wv = D::load(w0, kbx, iqs, sgrid);
                         if ((k & 16) != 0) {
 #pragma unroll 1
                             for (int j = 0; j < cn; ++j) {
@@ -7342,7 +7425,6 @@ __global__ void __launch_bounds__(256) native_gu_fused16_kernel(const unsigned l
                                 se[j] += D::apply_u(wv, u, sxd[j * xb + k]);
                             }
                         }
-                        if (kn < total_k) raw_cur = raw_nxt;
                     }
                 }
 #pragma unroll 1
