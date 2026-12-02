@@ -363,6 +363,49 @@ __global__ void dequant_q8_0_packed_kernel(const int8_t* __restrict__ qs, const 
     }
 }
 
+// Q6_K SoA ([ql][qh][sc][d], STRATA_Q6_DENSE_PACKED=1 / STRATA_Q6_PACKED=3, or bitplane [u4][r2][sc][d]):
+// 8-byte loads from planar ql/qh, bitwise identical to group32<14> and wide8<14>, supporting arbitrary ld for prefill.
+template <typename T, bool VEC_OUT, bool IS_BP>
+__global__ void dequant_q6_k_packed_kernel(const uint8_t* __restrict__ ql_pl, const uint8_t* __restrict__ qh_pl,
+                                           const int8_t* __restrict__ sc_pl, const __half* __restrict__ d_pl,
+                                           int64_t row0, int64_t rows, int64_t cols, int64_t groups_per_row,
+                                           int64_t ld, T* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * groups_per_row * 4) return;
+    const int64_t g = i >> 2, r = g / groups_per_row, gi = g - r * groups_per_row;
+    const int piece = (int) (i & 3);
+    const int l0 = 8 * piece;
+    const int64_t sb = gi >> 3;
+    const int gi_sub = (int) (gi & 7), n = gi_sub >> 2, qu = gi_sub & 3;
+    const int64_t nb_row = cols >> 8;
+    const int64_t blk = (row0 + r) * nb_row + sb;
+    const uint8_t* qlp = ql_pl + blk * 128 + 64 * n + ((qu & 1) ? 32 : 0) + l0;
+    const uint8_t* qhp = qh_pl + blk * 64 + 32 * n + l0;
+    const uint64_t ql = *reinterpret_cast<const uint64_t*>(qlp);
+    const uint64_t qh = *reinterpret_cast<const uint64_t*>(qhp);
+    const int8_t sc = sc_pl[blk * 16 + 8 * n + (l0 >> 4) + 2 * qu];
+    const float ds = __half2float(d_pl[blk]) * (float) sc;
+    __align__(16) T v[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int lb = (int) (ql >> (8 * k)) & 0xFF;
+        const int hb = (int) (qh >> (8 * k)) & 0xFF;
+        const int nib = (qu >= 2) ? (lb >> 4) : (lb & 0xF);
+        const int b2 = (hb >> (2 * qu)) & 3;
+        const int q = IS_BP ? ((nib << 2) | b2) : (nib | (b2 << 4));
+        put(v, k, ds * (float) (q - 32));
+    }
+    T* dst = out + r * ld + gi * 32 + l0;
+    if constexpr (VEC_OUT) {
+        uint4* o = reinterpret_cast<uint4*>(dst);
+#pragma unroll
+        for (int k = 0; k < (int) (8 * sizeof(T) / 16); ++k) o[k] = reinterpret_cast<const uint4*>(v)[k];
+    } else {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) dst[k] = v[k];
+    }
+}
+
 bool geometry(int type, int& block_elems, int& block_bytes) {
     switch (type) {
     case 2: block_elems = 32; block_bytes = 18; return true;
@@ -412,6 +455,44 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
             const cudaError_t e = cudaGetLastError();
             if (e != cudaSuccess) {
                 std::fprintf(stderr, "dequant packed launch: %s\n", cudaGetErrorString(e));
+                std::exit(1);
+            }
+            return;
+        }
+    }
+    if (type == 14) {
+        const void* pql = nullptr;
+        const void* pqh = nullptr;
+        const int8_t* psc = nullptr;
+        const void* pd = nullptr;
+        int pn_in = 0, pn_out = 0;
+        bool is_bp = false;
+        if (native_q6_k_packed_lookup(blocks, &pql, &pqh, &psc, &pd, &pn_in, &pn_out, &is_bp) &&
+            pn_in == cols && row0 >= 0 && row0 + rows <= pn_out) {
+            const bool vec_out = (reinterpret_cast<uintptr_t>(out) & 15) == 0 &&
+                                 (((size_t) ld * sizeof(T)) % 16) == 0;
+            const unsigned qgrid = (unsigned) ((4 * total + 255) / 256);
+            const auto* ql_u8 = reinterpret_cast<const uint8_t*>(pql);
+            const auto* qh_u8 = reinterpret_cast<const uint8_t*>(pqh);
+            const auto* d_h = reinterpret_cast<const __half*>(pd);
+            if (is_bp) {
+                if (vec_out)
+                    dequant_q6_k_packed_kernel<T, true, true><<<qgrid, 256, 0, st>>>(
+                        ql_u8, qh_u8, psc, d_h, row0, rows, cols, gpr, ld, out);
+                else
+                    dequant_q6_k_packed_kernel<T, false, true><<<qgrid, 256, 0, st>>>(
+                        ql_u8, qh_u8, psc, d_h, row0, rows, cols, gpr, ld, out);
+            } else {
+                if (vec_out)
+                    dequant_q6_k_packed_kernel<T, true, false><<<qgrid, 256, 0, st>>>(
+                        ql_u8, qh_u8, psc, d_h, row0, rows, cols, gpr, ld, out);
+                else
+                    dequant_q6_k_packed_kernel<T, false, false><<<qgrid, 256, 0, st>>>(
+                        ql_u8, qh_u8, psc, d_h, row0, rows, cols, gpr, ld, out);
+            }
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                std::fprintf(stderr, "dequant q6 packed launch: %s\n", cudaGetErrorString(e));
                 std::exit(1);
             }
             return;
