@@ -137,10 +137,10 @@ Both MI50s are dedicated (`layer_split: 25`, 100% VRAM expert residency with ded
 
 ---
 
-## 8. Prioritized Next Steps (Post-Phase 7A, Highest-ROI First)
+## 8. Prioritized Next Steps (Post-Phase 7B)
 
-1. **`gfx906` `v_dot4_i32_i8` Micro-GEMM for Dense MMVQ + LM Head (`T = 4..16`) & `STRATA_VERIFY_MAX_T=16` (`native_mmvq.cu`):** Dense MMVQ + LM Head still accounts for `~40–45%` of each decode step and hits a compute wall at `T=6..8` (LM Head `Q6_K` drops from `573 GB/s` at `T=1` to `169 GB/s` / `3.09 ms` at `T=8` — `~3.3 TOPS` out of `53.6 TOPS` `v_dot4_i32_i8`). Register-tiled `M×T` `sdot4` micro-GEMM + single-pass `T=9..16` unlocks much faster LM head/dense verify and single-pass 4-slot batch verification.
-2. **Post-7A Kernel Re-Profile + DFlash2 (`strata1` pack + Draft Core + Stage Re-Balance):** Re-check GPU 0 vs GPU 1 split balance (`layer_split=24` vs `25`) after Phase 7A, sweep `--draft-conf` for the higher-acceptance `strata1` `q4_0-selq4` pack (`+3.5 pp` code, `+2.7 pp` prose), and profile/optimize DFlash2 draft wall time (`dflash2.cu`).
+1. **Dense projections and LM head:** Keep the Phase 7A raw Wave64 kernel. On the [Phase 7B workloads](#921-phase-7b-decode-experiments), solo verification usually used 2–4 rows. Test those widths on both the head and GDN QKV before targeting wider windows. Effective GB/s counts weight bytes once; it is not measured HBM traffic or proof that integer dot throughput is the limit.
+2. **DFlash2 and stage balance:** Keep the original pack, split 25 and two batch groups. For solo, measure the wait for fresh drafts separately from work overlapped with verification. For batch, establish repeatability of concurrent greedy output on the unchanged binary before attributing a small timing or output difference to a candidate.
 3. **Fused Shared Expert (`gate+up+SwiGLU+Q8_1`) + Router + MoE `T>=2` Compute Wall (`shared_expert.cu`, `native_bf16.cu`, `iq_kernels.cu`):** Fuse shared expert's 3-kernel `gate`+`up`+`SwiGLU+Q8_1` chain (141 launches/step) and overlap with routed MoE; optimize/fuse BF16 router GEMV (`native_bf16.cu`) + top-10; close the `T=4` bandwidth drop in Mode 12 MoE (`IQ3_S gu` `372→214 GB/s`, `IQ4_NL down` `500→273 GB/s`).
 4. **Prefill & Long-Context Scaling (`i8_expert.cuh`, `qsa_decode_attn.cu`):** Further optimize `i8w2_kernel` MoE prefill GEMMs and long-context (`>32k`) QSA `k8v4` decode bandwidth.
 5. **Modern ROCm (6.3+ / 7.x) + Clang 20+ toolchain evaluation for `gfx906`:** Evaluate newer LLVM register allocation and rocBLAS FP16 prefill GEMMs beyond Debian Trixie ROCm 5.7 / Clang 17.
@@ -506,6 +506,27 @@ Replaced the three hottest `gfx906` decode buckets directly in place as `gfx906`
 - **`solo_code` (`256` ct):** `91.7 / 85.0 tok/s` → **`97.5 / 90.9 tok/s`** pure / e2e (**`+6.3%` / `+6.9%`**, identical `70.5%` draft acc)
 - **`batch4_code` (`1,024` ct):** `121.9 agg e2e` → **`137.3 agg e2e`** (`34.3 tok/s/slot`, **`+12.6%`**, `71.7%` draft acc)
 - **Mandatory 5-path parity gate & live elastic vision:** **PASSED (`0` failures)** — `|dp| = 0.0000`, `|dlp| = 0.0000` on all 4 solo short/long/allowed probes (`97.86%–99.80%`), `|dp| <= 0.0064` on concurrent 4-slot batch (`98.68%` / `99.71%`), `6/6` `exact_text_match = True`; live elastic vision encoder loaded in `4.4 s` (`1,322 MiB`, `819 / 573 MiB` free remaining while loaded) and answered accurately.
+
+### 9.21 Phase 7B decode experiments
+
+Dual MI50, Phase 7A engine 0.1.72, IQ3_S, DFlash2, greedy decoding, thinking off. Live traffic was drained and the service stopped for isolated measurements. Each serving arm had a 32-token warmup, a 160-token prose request, a 160-token code request and four concurrent 160-token code requests. These short-prompt rates include prompt processing and should not be compared to the 256-token figures above.
+
+| Staging arm | Solo prose tok/s | Solo code tok/s | Batch4 total tok/s | Quality gate |
+|---|---:|---:|---:|---|
+| Phase 7A: split 25, original pack, two groups | 66.54 | 73.53 | 143.23 | Passed; reference |
+| Same binary and settings, repeat | 64.92 | 72.04 | 140.96 | Concurrent greedy text differed |
+| One four-slot group, up to 16 target rows | 64.93 | 71.53 | 74.05 | Concurrent greedy text differed |
+| Split 24 only | 62.83 | 70.10 | 110.78 | Concurrent greedy text differed |
+| `strata1` pack only | 64.55 | 70.91 | 133.61 | Concurrent greedy text differed |
+| Original pack, slot drafter capped at 3 instead of 7 | 66.74 | 72.99 | 146.10 | Concurrent greedy text differed |
+
+**Where time went.** A separate profiled 32-token code request averaged `T=3.54`: GPU 0 took 19.30 ms/window and GPU 1 took 19.22 ms/window, including 1.95 ms for the head. On the 160-token requests, 65/71 prose and 57/66 code verification windows had 2–4 rows. Fresh draft launch to ready averaged 5.15 ms for prose and 5.01 ms for code (46 and 35 fresh windows). Some of that overlapped rollback; it is not all recoverable wall time. In batch4, the host measured 22.38/26.76 ms per group on stages 0/1 at split 25. Moving a layer to stage 1 widened the gap to 21.21/31.48 ms; the resident count fell from 24,576 to 24,473 experts.
+
+**Q6_K kernels.** At `K=2560`, a Wave64 register tile with two output rows and a pre-transposed activation panel matched the raw kernel bitwise, including a partial row tile. At `T=8` it took 3.466 vs 3.012 ms for the 248,320-row head and 155.55 vs 131.44 µs for 10,240-row GDN QKV, including panel creation. Four-row tiles and alternate raw load schedules did not beat Phase 7A at `T=6,8`. A single raw 12-column head pass took 4.558 vs 4.966 ms for 8+4; at 16 columns it took 8.272 vs 6.056 ms for 8+8. A win at 12 did not carry over to 16.
+
+**Wide verification.** The `gfx906` compatibility build defaults to 8 rows, not the standard HIP build’s 16. The staging build used `-DSTRATA_WINDOW_MAX_T=16`, sized target verifier, handoff and penalty buffers for the aggregate rows, and kept each slot at three proposals or fewer. It reached 16 target rows with four active slots and full expert residency. MMVQ matched single columns on 696,320 outputs at widths 1–16, with zero non-finite values. Routing, resident planning, hyper-connections, GDN and grouped expert checks passed. One group still delivered roughly half the throughput of two pipelined groups.
+
+**Decision: keep Phase 7A unchanged.** The reference passed short and long classification/logprob checks, a follow-up reusing 4,378 tokens, constrained output, JSON and concurrent decode. All four candidates differed from the reference on the same concurrent greedy generation. The unchanged repeat differed there too: this gate did not establish that the candidates caused the divergence, and none qualified for deployment. The small raw rate difference for the three-proposal cap is not a verified gain.
 
 ## 10. Production Incident: Nightly Backup Stalls the VM's Disk (measured, 2026-11-25)
 The rig is a KVM guest. Its hypervisor backs it up every night in snapshot mode. The backup freezes the guest file system for a moment (the QEMU guest agent logs `guest-fsfreeze`, around 23:00-23:15), then copies the disk while the VM runs. In that mode a guest write to a block that is not yet backed up waits until the old block has reached the backup target ("copy-before-write"). When the backup target is slow, every write in the guest waits.
