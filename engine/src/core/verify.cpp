@@ -228,7 +228,7 @@ inline bool g_qfuse_hc() {
     }();
     if (forced >= 0) return forced == 1;
 #if defined(STRATA_HIP_GFX906)
-    return false;
+    return true;   // gfx906 default: gr_up_f16_wave_kernel / gr_up_fast2_kernel fuse bitwise-exact gr_q8_tail
 #else
     static strata::core::PerDeviceFlag<> gfx12_dev;   // per card (#4431): a gfx11 + gfx12 split must not share the first card's answer
     int dev = 0;

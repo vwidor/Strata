@@ -4618,11 +4618,12 @@ __global__ void __launch_bounds__(THREADS) gr_norm_split_f16_kernel(GrMulti m, u
     for (int j = 0; j < KS; ++j) {
         if (ok[j]) {
             const int i = t * 4 + (k0 + j) * THREADS * 4;
-            // Multiply r*rs FIRST so |r|~1e5 normalizes to O(1) before g*r and FP16 conversion!
-            const float x0 = (r[j].x * rs) * g[j].x;
-            const float x1 = (r[j].y * rs) * g[j].y;
-            const float x2 = (r[j].z * rs) * g[j].z;
-            const float x3 = (r[j].w * rs) * g[j].w;
+            // Match gr_norm_fast_kernel's exact (r * g) * rs FP32 rounding order (0 bitwise diffs vs GR_SPLIT=3)
+            // while still normalizing |r|~1e5 to O(1) in FP32 before FP16 conversion.
+            const float x0 = (r[j].x * g[j].x) * rs;
+            const float x1 = (r[j].y * g[j].y) * rs;
+            const float x2 = (r[j].z * g[j].z) * rs;
+            const float x3 = (r[j].w * g[j].w) * rs;
             dst[i / 2 + 0] = gr_f2h2(x0, x1);
             dst[i / 2 + 1] = gr_f2h2(x2, x3);
         }
@@ -4655,26 +4656,31 @@ __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_f16_wave_kernel(GrMulti
         if (m.a[0].w_inject == nullptr || wave >= HC) return;
         const int row = wave;
         const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_inject + (size_t) row * D) + sl * (GS2_SL / 8);
-        const uint4 wv0 = __ldg(w4 + lane);
-        const uint4 wv1 = __ldg(w4 + lane + 64);
         float acc[T];
 #pragma unroll
         for (int k = 0; k < T; ++k) acc[k] = 0.0f;
-        const uint4 wv[2] = {wv0, wv1};
+        uint4 wv_pre[2];
+        if constexpr (T <= 4) {
+            wv_pre[0] = __ldg(w4 + lane);
+            wv_pre[1] = __ldg(w4 + lane + 64);
+        }
 #pragma unroll
         for (int q = 0; q < 2; ++q) {
-            const Bf16x8 wu = unpack8(wv[q]);
+            const uint4 wvq = (T <= 4) ? wv_pre[q] : __ldg(w4 + lane + 64 * q);
+            const Bf16x8 wu = unpack8(wvq);
             const strata_gr_f16x2 w0 = gr_f2h2(wu.a.x, wu.a.y), w1 = gr_f2h2(wu.a.z, wu.a.w);
             const strata_gr_f16x2 w2 = gr_f2h2(wu.b.x, wu.b.y), w3 = gr_f2h2(wu.b.z, wu.b.w);
             const int j = lane + 64 * q;
 #pragma unroll
             for (int k = 0; k < T; ++k) {
-                const strata_gr_f16x2* x2 = tile2 + k * (GS2_SL / 2) + j * 4;
+                const uint4 xv = *reinterpret_cast<const uint4*>(tile2 + k * (GS2_SL / 2) + j * 4);
+                const strata_gr_f16x2* x2 = reinterpret_cast<const strata_gr_f16x2*>(&xv);
                 float a = gr_fdot2(w0, x2[0], 0.0f);
                 a = gr_fdot2(w1, x2[1], a);
                 a = gr_fdot2(w2, x2[2], a);
                 a = gr_fdot2(w3, x2[3], a);
                 acc[k] += a;
+                if constexpr (T >= 6) __builtin_amdgcn_sched_barrier(0);
             }
         }
 #pragma unroll
@@ -4714,7 +4720,8 @@ __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_f16_wave_kernel(GrMulti
             const int j = lane + 64 * q;
 #pragma unroll
             for (int k = 0; k < T; ++k) {
-                const strata_gr_f16x2* x2 = tile2 + k * (GS2_SL / 2) + j * 4;
+                const uint4 xv = *reinterpret_cast<const uint4*>(tile2 + k * (GS2_SL / 2) + j * 4);
+                const strata_gr_f16x2* x2 = reinterpret_cast<const strata_gr_f16x2*>(&xv);
                 float a = gr_fdot2(w0, x2[0], 0.0f);
                 a = gr_fdot2(w1, x2[1], a);
                 a = gr_fdot2(w2, x2[2], a);
@@ -4818,7 +4825,8 @@ __global__ void __launch_bounds__(THREADS) gr_up_f16_wave_kernel(GrMulti m, cons
             const int h2_off = off_el >> 1;
 #pragma unroll
             for (int k = 0; k < T; ++k) {
-                const strata_gr_f16x2* x2 = lo16[k] + h2_off;
+                const uint4 xv = *reinterpret_cast<const uint4*>(lo16[k] + h2_off);
+                const strata_gr_f16x2* x2 = reinterpret_cast<const strata_gr_f16x2*>(&xv);
                 float a = gr_fdot2(w0, x2[0], 0.0f);
                 a = gr_fdot2(w1, x2[1], a);
                 a = gr_fdot2(w2, x2[2], a);
@@ -4880,7 +4888,8 @@ void launch_f16_wave_t(const GrMulti& m, float* xn_scratch, cudaStream_t st, uns
 int g_gr_split_override = -1;
 int gr_split_mode_active() {
     if (g_gr_split_override >= 0) return g_gr_split_override;
-    static const int env = [] { const char* v = std::getenv("STRATA_GR_SPLIT"); return v ? std::atoi(v) : 0; }();
+    // gfx906 default: mode 6 (turbo 4-stage wave64 FP16 HC + fused Q8_1 epilogue, bitwise identical to mode 3).
+    static const int env = [] { const char* v = std::getenv("STRATA_GR_SPLIT"); return v ? std::atoi(v) : 6; }();
     return env;
 }
 #endif
@@ -5342,26 +5351,16 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         return false;   // the v3 read: no q8_1 (the caller quantizes)
     }
 #if defined(STRATA_HIP_GFX906)
-    // gfx906, opt-in STRATA_GR_SPLIT=1 (5 slices), =2 (10 slices exact FP32), =3 (10 slices FP16 dot2 down+up),
-    // =4 (10 slices FP16 dot2 down + exact FP32 up), =5 (planar Q8_0 with STRATA_HC_Q8=1),
-    // =6 (2-kernel folded wave64 FP16 down+up with BF16 weights + per-32 block scaling + atomic-free Q8_1 epilogue).
+    // gfx906 default (mode 6): turbo 4-stage wave64 FP16 HC + fused Q8_1 epilogue (0 bitwise diffs vs mode 3).
+    // Explicit overrides: STRATA_GR_SPLIT=2 (exact FP32), =3 (legacy 10-slice FP16), =4 (FP16 down + FP32 up), =1 (5-slice).
     const int split_mode = gr_split_mode_active();
-    if ((split_mode == 6 || split_mode == 7) && a[0].s_down == nullptr) {
-        const bool wf16 = (split_mode == 7);
-#define STRATA_GR_S6_CASE(K) case K: \
-        if (wf16) launch_f16_wave_t<K, true>(m, xn_scratch, st, stamp_buf, stamp_i0); \
-        else launch_f16_wave_t<K, false>(m, xn_scratch, st, stamp_buf, stamp_i0); break
+    if (split_mode == 6 && a[0].s_down == nullptr) {
+#define STRATA_GR_S6_CASE(K) case K: launch_f16_wave_t<K, false>(m, xn_scratch, st, stamp_buf, stamp_i0); break
         switch (n_tok) {
             STRATA_GR_S6_CASE(1); STRATA_GR_S6_CASE(2); STRATA_GR_S6_CASE(3); STRATA_GR_S6_CASE(4);
             STRATA_GR_S6_CASE(5); STRATA_GR_S6_CASE(6);
-            case 7: if constexpr (kFusedGrMaxT >= 7) {
-                if (wf16) launch_f16_wave_t<7, true>(m, xn_scratch, st, stamp_buf, stamp_i0);
-                else launch_f16_wave_t<7, false>(m, xn_scratch, st, stamp_buf, stamp_i0);
-            } break;
-            default: if constexpr (kFusedGrMaxT >= 8) {
-                if (wf16) launch_f16_wave_t<8, true>(m, xn_scratch, st, stamp_buf, stamp_i0);
-                else launch_f16_wave_t<8, false>(m, xn_scratch, st, stamp_buf, stamp_i0);
-            } break;
+            case 7: if constexpr (kFusedGrMaxT >= 7) launch_f16_wave_t<7, false>(m, xn_scratch, st, stamp_buf, stamp_i0); break;
+            default: if constexpr (kFusedGrMaxT >= 8) launch_f16_wave_t<8, false>(m, xn_scratch, st, stamp_buf, stamp_i0); break;
         }
 #undef STRATA_GR_S6_CASE
         const cudaError_t e = cudaGetLastError();

@@ -136,6 +136,20 @@ void fill_random_iq4xs(std::vector<uint8_t>& buf, int n_in, int n_out, uint32_t 
     }
 }
 
+void fill_random_q80(std::vector<uint8_t>& buf, int n_in, int n_out, uint32_t seed) {
+    const size_t nb = (size_t) (n_in / 32) * (size_t) n_out;
+    buf.resize(nb * 34);
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> q_d(-127, 127);
+    std::uniform_real_distribution<float> d_dist(0.0005f, 0.005f);
+    for (size_t b = 0; b < nb; ++b) {
+        uint8_t* p = buf.data() + b * 34;
+        const uint16_t d = f32_to_fp16(d_dist(rng));
+        p[0] = (uint8_t) (d & 0xffu); p[1] = (uint8_t) (d >> 8);
+        for (int i = 0; i < 32; ++i) p[2 + i] = (uint8_t) (int8_t) q_d(rng);
+    }
+}
+
 void make_x_q8_1(const std::vector<float>& hx, int n_in, int ncols, void* dx_q8_1, cudaStream_t s) {
     float* dx_f = nullptr;
     CK(cudaMalloc(&dx_f, hx.size() * sizeof(float)));
@@ -189,13 +203,24 @@ bool test_pillar1_q6k_dense(cudaStream_t s) {
     for (float& v : hx) v = nd(rng);
     make_x_q8_1(hx, n_in, 8, dx, s);
 
-    // Bitwise MMVQ parity (R=2 and R=4) across T = 1, 2, 4, 6, 8
-    native_mmvq_set_b6_rows(2);
+    // Bitwise MMVQ parity (raw default V2=5, R=4 V2=8, packed R=1/2/3/4) vs reference wave kernel (V2=0) across T = 1, 2, 4, 6, 8
     for (int T : {1, 2, 4, 6, 8}) {
+        native_mmvq_set_b6_rows(0);
         native_q6_k_mmvq(dw_raw, dx, dy_ref, n_in, n_out, T, s);
         std::vector<float> a((size_t) T * n_out), b((size_t) T * n_out);
         CK(cudaStreamSynchronize(s));
         CK(cudaMemcpy(a.data(), dy_ref, a.size() * 4, cudaMemcpyDeviceToHost));
+        for (int m : {5, 8}) {
+            native_mmvq_set_b6_rows(m);
+            native_q6_k_mmvq(dw_raw, dx, dy_got, n_in, n_out, T, s);
+            CK(cudaStreamSynchronize(s));
+            CK(cudaMemcpy(b.data(), dy_got, b.size() * 4, cudaMemcpyDeviceToHost));
+            if (std::memcmp(a.data(), b.data(), a.size() * 4) != 0) {
+                std::fprintf(stderr, "FAIL Pillar 1A Q6_K raw mode=%d T=%d differs from reference!\n", m, T);
+                return false;
+            }
+        }
+        native_mmvq_set_b6_rows(5);
         for (int r : {1, 2, 3, 4}) {
             native_q6_k_set_pack_rows(r);
             native_q6_k_mmvq(dw_pk, dx, dy_got, n_in, n_out, T, s);
@@ -206,16 +231,27 @@ bool test_pillar1_q6k_dense(cudaStream_t s) {
                 return false;
             }
         }
-        // Fused pair [K; V] bitwise parity
+        // Fused pair [K; V] bitwise parity (raw + packed)
+        native_mmvq_set_b6_rows(0);
         native_q6_k_mmvq(dw_raw_k, dx, dy2_ref, n_in, n_out_kv, T, s);
+        native_mmvq_set_b6_rows(5);
+        const bool paired_raw = native_mmvq_pair(14, dw_raw_k, dw_raw_k, dx, dy_got, dy2_got, n_in, n_out_kv, T, s);
+        CK(cudaStreamSynchronize(s));
+        std::vector<float> kref((size_t) T * n_out_kv), kg1((size_t) T * n_out_kv), kg2((size_t) T * n_out_kv);
+        CK(cudaMemcpy(kref.data(), dy2_ref, kref.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(kg1.data(), dy_got, kg1.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(kg2.data(), dy2_got, kg2.size() * 4, cudaMemcpyDeviceToHost));
+        if (!paired_raw || std::memcmp(kref.data(), kg1.data(), kref.size() * 4) != 0 ||
+            std::memcmp(kref.data(), kg2.data(), kref.size() * 4) != 0) {
+            std::fprintf(stderr, "FAIL Pillar 1A Q6_K raw pair T=%d differs!\n", T);
+            return false;
+        }
         const bool paired = native_mmvq_pair(14, dw_pk_k, dw_pk_v, dx, dy_got, dy2_got, n_in, n_out_kv, T, s);
         if (!paired) {
             std::fprintf(stderr, "FAIL Pillar 1A Q6_K packed pair returned false at T=%d\n", T);
             return false;
         }
         CK(cudaStreamSynchronize(s));
-        std::vector<float> kref((size_t) T * n_out_kv), kg1((size_t) T * n_out_kv), kg2((size_t) T * n_out_kv);
-        CK(cudaMemcpy(kref.data(), dy2_ref, kref.size() * 4, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(kg1.data(), dy_got, kg1.size() * 4, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(kg2.data(), dy2_got, kg2.size() * 4, cudaMemcpyDeviceToHost));
         if (std::memcmp(kref.data(), kg1.data(), kref.size() * 4) != 0 ||
@@ -276,18 +312,18 @@ bool test_pillar1_q6k_dense(cudaStream_t s) {
     for (int T : {1, 4, 6, 8}) {
         native_mmvq_set_b6_rows(0);
         const double t_raw0 = bench_us(s, 5, 40, [&] { native_q6_k_mmvq(dw_raw, dx, dy_ref, n_in, n_out, T, s); });
-        native_mmvq_set_b6_rows(2);
-        const double t_raw2 = bench_us(s, 5, 40, [&] { native_q6_k_mmvq(dw_raw, dx, dy_ref, n_in, n_out, T, s); });
-        native_q6_k_set_pack_rows(1);
-        const double t_n1 = bench_us(s, 5, 40, [&] { native_q6_k_mmvq(dw_pk, dx, dy_got, n_in, n_out, T, s); });
-        native_q6_k_set_pack_rows(3);
-        const double t_n2 = bench_us(s, 5, 40, [&] { native_q6_k_mmvq(dw_pk, dx, dy_got, n_in, n_out, T, s); });
+        native_mmvq_set_b6_rows(5);
+        const double t_raw5 = bench_us(s, 5, 40, [&] { native_q6_k_mmvq(dw_raw, dx, dy_ref, n_in, n_out, T, s); });
+        native_mmvq_set_b6_rows(8);
+        const double t_raw8 = bench_us(s, 5, 40, [&] { native_q6_k_mmvq(dw_raw, dx, dy_ref, n_in, n_out, T, s); });
         native_q6_k_set_pack_rows(2);
         const double t_pk2 = bench_us(s, 5, 40, [&] { native_q6_k_mmvq(dw_pk, dx, dy_got, n_in, n_out, T, s); });
-        std::printf("  BENCH Q6_K 2560x10240 T=%d: raw0=%.1f | raw2(prod)=%.1f | nol_R1=%.1f (%.2fx) | nol_R2=%.1f (%.2fx) | lds_R2=%.1f (%.2fx vs prod) us\n",
-                    T, t_raw0, t_raw2, t_n1, t_raw2 / t_n1, t_n2, t_raw2 / t_n2, t_pk2, t_raw2 / t_pk2);
+        native_q6_k_set_pack_rows(4);
+        const double t_pk4 = bench_us(s, 5, 40, [&] { native_q6_k_mmvq(dw_pk, dx, dy_got, n_in, n_out, T, s); });
+        std::printf("  BENCH Q6_K 2560x10240 T=%d: raw0=%.1f | kt_R2(def)=%.1f (%.2fx) | kt_R4=%.1f (%.2fx) | pk_R2=%.1f | pk_R4=%.1f us\n",
+                    T, t_raw0, t_raw5, t_raw0 / t_raw5, t_raw8, t_raw0 / t_raw8, t_pk2, t_pk4);
     }
-    native_mmvq_set_b6_rows(0);
+    native_mmvq_set_b6_rows(-1);
     for (int T : {4, 6, 8}) {
         native_mmvq_set_b6_rows(2);
         const double t_rp = bench_us(s, 5, 40, [&] { native_mmvq_pair(14, dw_raw_k, dw_raw_k, dx, dy_got, dy2_got, n_in, n_out_kv, T, s); });
@@ -309,19 +345,27 @@ bool test_pillar1_q6k_dense(cudaStream_t s) {
 }
 
 bool test_pillar1_q4k_iq4xs(cudaStream_t s) {
-    std::printf("\n=== Pillar 1B: Wave64 T=32 Q4_K (2560x6144) & IQ4_XS (2560x12288) ===\n");
+    std::printf("\n=== Pillar 1B: Zero-Div/0-Conflict SHARE_X Wave64 Q4_K, IQ4_XS & Q8_0 ===\n");
     const int n_in = 2560;
-    const int n_q4 = 6144, n_iq = 12288;
-    std::vector<uint8_t> h_q4, h_iq;
+    const int n_q4 = 6144, n_iq = 12288, n_q8 = 6144;
+    std::vector<uint8_t> h_q4, h_iq, h_q8, h_q8_pk;
     fill_random_q4k(h_q4, n_in, n_q4, 301);
     fill_random_iq4xs(h_iq, n_in, n_iq, 302);
+    fill_random_q80(h_q8, n_in, n_q8, 304);
+    h_q8_pk.resize(h_q8.size());
+    native_q8_0_pack_host(h_q8.data(), h_q8_pk.data(), n_in, n_q8);
 
-    void *dw_q4 = nullptr, *dw_iq = nullptr, *dx = nullptr;
+    void *dw_q4 = nullptr, *dw_iq = nullptr, *dw_q8 = nullptr, *dw_q8_pk = nullptr, *dx = nullptr;
     float *dy_ref = nullptr, *dy_got = nullptr;
     CK(cudaMalloc(&dw_q4, h_q4.size()));
     CK(cudaMalloc(&dw_iq, h_iq.size()));
+    CK(cudaMalloc(&dw_q8, h_q8.size()));
+    CK(cudaMalloc(&dw_q8_pk, h_q8_pk.size()));
     CK(cudaMemcpy(dw_q4, h_q4.data(), h_q4.size(), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dw_iq, h_iq.data(), h_iq.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dw_q8, h_q8.data(), h_q8.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dw_q8_pk, h_q8_pk.data(), h_q8_pk.size(), cudaMemcpyHostToDevice));
+    native_q8_0_packed_register(dw_q8_pk, dw_q8_pk, n_in, n_q8);
     CK(cudaMalloc(&dx, native_q8_1_bytes(n_in, 8)));
     CK(cudaMalloc(&dy_ref, (size_t) 8 * n_iq * 4));
     CK(cudaMalloc(&dy_got, (size_t) 8 * n_iq * 4));
@@ -333,66 +377,97 @@ bool test_pillar1_q4k_iq4xs(cudaStream_t s) {
     make_x_q8_1(hx, n_in, 8, dx, s);
 
     for (int T : {1, 2, 4, 6, 8}) {
-        // Q4_K parity
-        native_mmvq_set_b6_rows(2);
+        // Q4_K bitwise parity vs reference wave kernel (V2=0)
+        native_mmvq_set_b6_rows(0);
         native_q4_k_mmvq(dw_q4, dx, dy_ref, n_in, n_q4, T, s);
         CK(cudaStreamSynchronize(s));
         std::vector<float> ref((size_t) T * n_q4), got((size_t) T * n_q4);
         CK(cudaMemcpy(ref.data(), dy_ref, ref.size() * 4, cudaMemcpyDeviceToHost));
-        for (int m : {4, 5}) {
+        for (int m : {5, 8}) {
             native_mmvq_set_b6_rows(m);
             native_q4_k_mmvq(dw_q4, dx, dy_got, n_in, n_q4, T, s);
             CK(cudaStreamSynchronize(s));
             CK(cudaMemcpy(got.data(), dy_got, got.size() * 4, cudaMemcpyDeviceToHost));
-            int nans = 0; double ma = 0;
-            const double rl2 = rel_l2(ref, got, &nans, &ma);
-            if (nans != 0 || rl2 > 1e-5) {
-                std::fprintf(stderr, "FAIL Pillar 1B Q4_K mode=%d T=%d rel_l2=%.3e nans=%d\n", m, T, rl2, nans);
+            if (std::memcmp(ref.data(), got.data(), ref.size() * 4) != 0) {
+                std::fprintf(stderr, "FAIL Pillar 1B Q4_K mode=%d T=%d differs bitwise from V2=0!\n", m, T);
                 return false;
             }
         }
-        // IQ4_XS parity
-        native_mmvq_set_b6_rows(2);
+        // IQ4_XS bitwise parity vs reference wave kernel (V2=0)
+        native_mmvq_set_b6_rows(0);
         native_iq4_xs_mmvq(dw_iq, dx, dy_ref, n_in, n_iq, T, s);
         CK(cudaStreamSynchronize(s));
         ref.resize((size_t) T * n_iq); got.resize((size_t) T * n_iq);
         CK(cudaMemcpy(ref.data(), dy_ref, ref.size() * 4, cudaMemcpyDeviceToHost));
-        for (int m : {4, 5}) {
+        for (int m : {5, 8}) {
             native_mmvq_set_b6_rows(m);
             native_iq4_xs_mmvq(dw_iq, dx, dy_got, n_in, n_iq, T, s);
             CK(cudaStreamSynchronize(s));
             CK(cudaMemcpy(got.data(), dy_got, got.size() * 4, cudaMemcpyDeviceToHost));
-            int nans = 0; double ma = 0;
-            const double rl2 = rel_l2(ref, got, &nans, &ma);
-            if (nans != 0 || rl2 > 1e-5) {
-                std::fprintf(stderr, "FAIL Pillar 1B IQ4_XS mode=%d T=%d rel_l2=%.3e nans=%d\n", m, T, rl2, nans);
+            if (std::memcmp(ref.data(), got.data(), ref.size() * 4) != 0) {
+                std::fprintf(stderr, "FAIL Pillar 1B IQ4_XS mode=%d T=%d differs bitwise from V2=0!\n", m, T);
                 return false;
             }
         }
+        // Q8_0 raw + packed bitwise parity vs reference wave kernel (V2=0)
+        native_mmvq_set_b6_rows(0);
+        native_q8_0_mmvq(dw_q8, dx, dy_ref, n_in, n_q8, T, s);
+        CK(cudaStreamSynchronize(s));
+        ref.resize((size_t) T * n_q8); got.resize((size_t) T * n_q8);
+        CK(cudaMemcpy(ref.data(), dy_ref, ref.size() * 4, cudaMemcpyDeviceToHost));
+        for (int m : {5, 8}) {
+            native_mmvq_set_b6_rows(m);
+            native_q8_0_mmvq(dw_q8, dx, dy_got, n_in, n_q8, T, s);
+            CK(cudaStreamSynchronize(s));
+            CK(cudaMemcpy(got.data(), dy_got, got.size() * 4, cudaMemcpyDeviceToHost));
+            if (std::memcmp(ref.data(), got.data(), ref.size() * 4) != 0) {
+                std::fprintf(stderr, "FAIL Pillar 1B Q8_0 raw mode=%d T=%d differs bitwise from V2=0!\n", m, T);
+                return false;
+            }
+        }
+        native_q8_0_mmvq(dw_q8_pk, dx, dy_got, n_in, n_q8, T, s);
+        CK(cudaStreamSynchronize(s));
+        CK(cudaMemcpy(got.data(), dy_got, got.size() * 4, cudaMemcpyDeviceToHost));
+        if (std::memcmp(ref.data(), got.data(), ref.size() * 4) != 0) {
+            std::fprintf(stderr, "FAIL Pillar 1B Q8_0 packed T=%d differs bitwise from V2=0!\n", T);
+            return false;
+        }
     }
-    std::printf("  PASS: Q4_K & IQ4_XS mode=4/5 vs mode=2: rel_l2 < 1e-5, 0 NaNs across T=1..8!\n");
+    std::printf("  PASS: Q4_K, IQ4_XS, Q8_0 (raw & packed) ktiled R=2/R=4 vs reference V2=0: 0 BITWISE DIFFS across T=1..8!\n");
 
     for (int T : {1, 4, 6, 8}) {
         auto run_q4 = [&](int m) {
             native_mmvq_set_b6_rows(m);
             return bench_us(s, 5, 40, [&] { native_q4_k_mmvq(dw_q4, dx, dy_got, n_in, n_q4, T, s); });
         };
-        const double q2 = run_q4(2), q4 = run_q4(4), q5 = run_q4(5), q7 = run_q4(7), q8 = run_q4(8);
-        std::printf("  BENCH Q4_K   2560x6144  T=%d: v2=2 %.1f | v2=4(nolR2) %.1f (%.2fx) | v2=5(hyb) %.1f (%.2fx) | v2=7 %.1f | v2=8 %.1f us\n",
-                    T, q2, q4, q2 / q4, q5, q2 / q5, q7, q8);
+        const double q0 = run_q4(0), q6 = run_q4(6), q5 = run_q4(5), q8 = run_q4(8), q9 = run_q4(9);
+        std::printf("  BENCH Q4_K   2560x6144  T=%d: ref0=%.1f | r1_nol=%.1f | kt_R2(def)=%.1f (%.2fx vs nol) | kt_R4=%.1f | kt_R1=%.1f us\n",
+                    T, q0, q6, q5, q6 / q5, q8, q9);
     }
     for (int T : {1, 4, 6, 8}) {
         auto run_iq = [&](int m) {
             native_mmvq_set_b6_rows(m);
             return bench_us(s, 5, 40, [&] { native_iq4_xs_mmvq(dw_iq, dx, dy_got, n_in, n_iq, T, s); });
         };
-        const double i2 = run_iq(2), i4 = run_iq(4), i5 = run_iq(5), i7 = run_iq(7), i8 = run_iq(8);
-        std::printf("  BENCH IQ4_XS 2560x12288 T=%d: v2=2 %.1f | v2=4(nolR2) %.1f (%.2fx) | v2=5(hyb) %.1f (%.2fx) | v2=7 %.1f | v2=8 %.1f us\n",
-                    T, i2, i4, i2 / i4, i5, i2 / i5, i7, i8);
+        const double i0 = run_iq(0), i6 = run_iq(6), i5 = run_iq(5), i8 = run_iq(8), i9 = run_iq(9);
+        std::printf("  BENCH IQ4_XS 2560x12288 T=%d: ref0=%.1f | r1_nol=%.1f | kt_R2(def)=%.1f (%.2fx vs nol) | kt_R4=%.1f | kt_R1=%.1f us\n",
+                    T, i0, i6, i5, i6 / i5, i8, i9);
+    }
+    for (int T : {1, 4, 6, 8}) {
+        auto run_q8 = [&](int m) {
+            native_mmvq_set_b6_rows(m);
+            return bench_us(s, 5, 40, [&] { native_q8_0_mmvq(dw_q8, dx, dy_got, n_in, n_q8, T, s); });
+        };
+        const double t0 = run_q8(0), t5 = run_q8(5), t8 = run_q8(8);
+        const double tpk = bench_us(s, 5, 40, [&] { native_q8_0_mmvq(dw_q8_pk, dx, dy_got, n_in, n_q8, T, s); });
+        std::printf("  BENCH Q8_0   2560x6144  T=%d: ref0=%.1f | kt_R2(def)=%.1f (%.2fx) | kt_R4=%.1f | Q8P=%.1f (%.2fx) us\n",
+                    T, t0, t5, t0 / t5, t8, tpk, t0 / tpk);
     }
 
-    native_mmvq_set_b6_rows(0);
-    CK(cudaFree(dw_q4)); CK(cudaFree(dw_iq)); CK(cudaFree(dx)); CK(cudaFree(dy_ref)); CK(cudaFree(dy_got));
+    native_mmvq_set_b6_rows(-1);
+    native_q8_0_packed_unregister(dw_q8_pk);
+    CK(cudaFree(dw_q4)); CK(cudaFree(dw_iq)); CK(cudaFree(dw_q8)); CK(cudaFree(dw_q8_pk));
+    CK(cudaFree(dx)); CK(cudaFree(dy_ref)); CK(cudaFree(dy_got));
     return true;
 }
 
@@ -581,7 +656,7 @@ bool test_pillar2_bitplane_head(cudaStream_t s) {
     CK(cudaMemcpy(dw_pk_std, h_raw.data(), h_raw.size(), cudaMemcpyHostToDevice));
     native_q6_k_pack_inplace(dw_pk_std, n_in, n_out, "bench head");
     for (int T : {1, 2, 4, 6, 8}) {
-        native_mmvq_set_b6_rows(2);
+        native_mmvq_set_b6_rows(5);
         const double t_raw = bench_us(s, 3, 25, [&] {
             native_q6_k_mmvq(dw_raw, dx, d_logits_ref, n_in, n_out, T, s);
             argmax_rows_nf(d_logits_ref, T, n_out, d_arg_scratch, d_tok_ref, d_nf, s);
@@ -591,22 +666,15 @@ bool test_pillar2_bitplane_head(cudaStream_t s) {
             native_q6_k_mmvq(dw_pk_std, dx, d_logits_ref, n_in, n_out, T, s);
             argmax_rows_nf(d_logits_ref, T, n_out, d_arg_scratch, d_tok_ref, d_nf, s);
         });
-        vhead_bitplane_set_gfx906_mode(0);
-        const double t_bp_lr2 = bench_us(s, 3, 25, [&] {
-            vhead_bitplane_argmax(bp, dx, T, d_tok_bp, s, d_nf, kNonfiniteBlocks);
+        native_q6_k_set_pack_rows(4);
+        const double t_pk4 = bench_us(s, 3, 25, [&] {
+            native_q6_k_mmvq(dw_pk_std, dx, d_logits_ref, n_in, n_out, T, s);
+            argmax_rows_nf(d_logits_ref, T, n_out, d_arg_scratch, d_tok_ref, d_nf, s);
         });
-        vhead_bitplane_set_gfx906_mode(1);
-        const double t_bp_nr2 = bench_us(s, 3, 25, [&] {
-            vhead_bitplane_argmax(bp, dx, T, d_tok_bp, s, d_nf, kNonfiniteBlocks);
-        });
-        vhead_bitplane_set_gfx906_mode(2);
-        const double t_bp_lr4 = bench_us(s, 3, 25, [&] {
-            vhead_bitplane_argmax(bp, dx, T, d_tok_bp, s, d_nf, kNonfiniteBlocks);
-        });
-        std::printf("  BENCH LM Head 2560x248320 T=%d: raw2=%.1f | Q6P_ldsR2=%.1f | BP_auto=%.1f (%.2fx vs raw2, %.2fx vs Q6P) | BP_nolR2=%.1f (%.2fx) | BP_ktR4=%.1f us\n",
-                    T, t_raw, t_pk2, t_bp_lr2, t_raw / t_bp_lr2, t_pk2 / t_bp_lr2, t_bp_nr2, t_raw / t_bp_nr2, t_bp_lr4);
+        std::printf("  BENCH LM Head 2560x248320 T=%d: raw_ktR2=%.1f | Q6P_ktR2=%.1f | Q6P_ktR4=%.1f us\n",
+                    T, t_raw, t_pk2, t_pk4);
     }
-    native_mmvq_set_b6_rows(0);
+    native_mmvq_set_b6_rows(-1);
     vhead_bitplane_set_gfx906_mode(-1);
 
     native_q6_k_set_pack_rows(2);
@@ -722,44 +790,51 @@ bool test_pillar3_folded_f16_hc(cudaStream_t s) {
 
     for (bool apply : {false, true}) {
         for (int T : {1, 2, 4, 6, 8}) {
-            std::vector<float> m2, lo2, io2, r2, m6, lo6, io6, r6;
+            std::vector<float> m2, lo2, io2, r2, m3, lo3, io3, r3, m6, lo6, io6, r6;
             std::vector<uint8_t> q8_6, q8_3;
             bool wq8_3 = false, wq8_6 = false;
             run_mode(2, T, apply, false, m2, lo2, io2, r2, q8_3, nullptr);
-            for (int cand : {3, 6, 7}) {
-                run_mode(cand, T, apply, true, m6, lo6, io6, r6, q8_6, &wq8_6);
-                if (!wq8_6) {
-                    std::fprintf(stderr, "FAIL Pillar 3: GR_SPLIT=%d did not report q8_mixed written!\n", cand);
-                    return false;
-                }
-                int nm = 0, nl = 0, ni = 0, nr = 0;
-                const double em = rel_l2(m2, m6, &nm);
-                const double el = rel_l2(lo2, lo6, &nl);
-                const double ei = rel_l2(io2, io6, &ni);
-                const double er = rel_l2(r2, r6, &nr);
-                if (nm || nl || ni || nr || em > 5e-4 || el > 5e-4 || ei > 5e-4 || er > 1e-6) {
-                    std::fprintf(stderr, "FAIL Pillar 3 GR_SPLIT=%d vs FP32 T=%d apply=%d: mix=%.3e lo=%.3e inj=%.3e R=%.3e nans=%d/%d/%d/%d\n",
-                                 cand, T, (int) apply, em, el, ei, er, nm, nl, ni, nr);
-                    return false;
-                }
-                native_quantize_q8_1(dMix, dQ8_ref, N, T, s);
-                CK(cudaStreamSynchronize(s));
-                std::vector<uint8_t> q8_ref(native_q8_1_bytes(N, T));
-                CK(cudaMemcpy(q8_ref.data(), dQ8_ref, q8_ref.size(), cudaMemcpyDeviceToHost));
-                if (std::memcmp(q8_6.data(), q8_ref.data(), q8_ref.size()) != 0) {
-                    std::fprintf(stderr, "FAIL Pillar 3: GR_SPLIT=%d q8_mixed differs from native_quantize_q8_1 at T=%d apply=%d!\n",
-                                 cand, T, (int) apply);
-                    return false;
-                }
+            run_mode(3, T, apply, true, m3, lo3, io3, r3, q8_3, &wq8_3);
+            run_mode(6, T, apply, true, m6, lo6, io6, r6, q8_6, &wq8_6);
+            if (!wq8_3 || !wq8_6) {
+                std::fprintf(stderr, "FAIL Pillar 3: GR_SPLIT=3/6 did not report q8_mixed written!\n");
+                return false;
             }
-            (void) wq8_3;
+            // Verify GR_SPLIT=6 (default) is 100% BITWISE IDENTICAL to GR_SPLIT=3!
+            if (std::memcmp(m3.data(), m6.data(), m3.size() * 4) != 0 ||
+                std::memcmp(lo3.data(), lo6.data(), lo3.size() * 4) != 0 ||
+                std::memcmp(io3.data(), io6.data(), io3.size() * 4) != 0 ||
+                std::memcmp(r3.data(), r6.data(), r3.size() * 4) != 0 ||
+                std::memcmp(q8_3.data(), q8_6.data(), q8_3.size()) != 0) {
+                std::fprintf(stderr, "FAIL Pillar 3: GR_SPLIT=6 differs bitwise from GR_SPLIT=3 at T=%d apply=%d!\n", T, (int) apply);
+                return false;
+            }
+            int nm = 0, nl = 0, ni = 0, nr = 0;
+            const double em = rel_l2(m2, m6, &nm);
+            const double el = rel_l2(lo2, lo6, &nl);
+            const double ei = rel_l2(io2, io6, &ni);
+            const double er = rel_l2(r2, r6, &nr);
+            if (nm || nl || ni || nr || em > 5e-4 || el > 5e-4 || ei > 5e-4 || er > 1e-6) {
+                std::fprintf(stderr, "FAIL Pillar 3 GR_SPLIT=6 vs FP32 T=%d apply=%d: mix=%.3e lo=%.3e inj=%.3e R=%.3e nans=%d/%d/%d/%d\n",
+                             T, (int) apply, em, el, ei, er, nm, nl, ni, nr);
+                return false;
+            }
+            native_quantize_q8_1(dMix, dQ8_ref, N, T, s);
+            CK(cudaStreamSynchronize(s));
+            std::vector<uint8_t> q8_ref(native_q8_1_bytes(N, T));
+            CK(cudaMemcpy(q8_ref.data(), dQ8_ref, q8_ref.size(), cudaMemcpyDeviceToHost));
+            if (std::memcmp(q8_6.data(), q8_ref.data(), q8_ref.size()) != 0) {
+                std::fprintf(stderr, "FAIL Pillar 3: GR_SPLIT=6 q8_mixed differs from native_quantize_q8_1 at T=%d apply=%d!\n",
+                             T, (int) apply);
+                return false;
+            }
         }
     }
-    std::printf("  PASS: GR_SPLIT=3/6/7 vs exact FP32 (incl. |R|~100,000 overflow stress): rel_l2 < 5e-4, 0 NaNs, q8_mixed BITWISE EXACT!\n");
+    std::printf("  PASS: GR_SPLIT=6 (default) vs GR_SPLIT=3: 0 BITWISE DIFFS; vs FP32 (incl. |R|~100k): rel_l2 < 5e-4, 0 NaNs, q8_mixed BITWISE EXACT!\n");
 
-    // Micro-benchmark: GR3+q8sep vs GR3+q8fuse vs GR6(BF16)+q8fuse vs GR7(FP16w)+q8fuse
+    // Micro-benchmark: GR3+q8sep vs GR3+q8fuse vs GR6(default)+q8fuse
     for (int T : {1, 4, 6, 8}) {
-        FusedGrArgs fa3[MAXT], fa3f[MAXT], fa7[MAXT];
+        FusedGrArgs fa3[MAXT], fa3f[MAXT];
         for (int t = 0; t < T; ++t) {
             fa3[t] = FusedGrArgs{};
             fa3[t].R = dR + (size_t) t * D; fa3[t].R_out = dR + (size_t) t * D; fa3[t].apply = true;
@@ -770,8 +845,6 @@ bool test_pillar3_folded_f16_hc(cudaStream_t s) {
             fa3f[t] = fa3[t];
             fa3f[t].q8_mixed = dQ8_hc + (size_t) t * (N / 32) * 36;
             fa3f[t].q8_cnt = dQ8_cnt;
-            fa7[t] = fa3f[t];
-            fa7[t].w_down = dWd16; fa7[t].w_up = dWu16;
         }
         CK(cudaMemcpy(dR, hR.data(), (size_t) T * D * 4, cudaMemcpyHostToDevice));
         fused_gr_set_split_override(3);
@@ -787,14 +860,8 @@ bool test_pillar3_folded_f16_hc(cudaStream_t s) {
         const double t6_fuse = bench_us(s, 5, 60, [&] {
             fused_gr_read_multi(fa3f, T, dXn, s);
         });
-        CK(cudaMemcpy(dR, hR.data(), (size_t) T * D * 4, cudaMemcpyHostToDevice));
-        fused_gr_set_split_override(7);
-        const double t7_fuse = bench_us(s, 5, 60, [&] {
-            fused_gr_read_multi(fa7, T, dXn, s);
-        });
-        std::printf("  BENCH HC read + Q8_1 T=%d: GR3+sep=%.1f | GR3+fuse=%.1f (%.2fx) | GR6(BF16)+fuse=%.1f (%.2fx, %+.1f us) | GR7(FP16w)+fuse=%.1f (%.2fx, %+.1f us)\n",
-                    T, t3_sep, t3_fuse, t3_sep / t3_fuse, t6_fuse, t3_sep / t6_fuse, t6_fuse - t3_sep,
-                    t7_fuse, t3_sep / t7_fuse, t7_fuse - t3_sep);
+        std::printf("  BENCH HC read + Q8_1 T=%d: GR3+sep=%.1f | GR3+fuse=%.1f (%.2fx) | GR6(def)+fuse=%.1f (%.2fx, %+.1f us)\n",
+                    T, t3_sep, t3_fuse, t3_sep / t3_fuse, t6_fuse, t3_sep / t6_fuse, t6_fuse - t3_sep);
     }
 
     fused_gr_set_split_override(-1);
