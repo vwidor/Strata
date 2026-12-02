@@ -3116,7 +3116,7 @@ __global__ void native_mmvq_wave_ktiled_kernel(const typename F::Block* __restri
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j) {
                     typename WO::X xv_nxt;
-                    if constexpr (j + 1 < NCOLS) {
+                    if (j + 1 < NCOLS) {
                         xv_nxt = WO::xload_lds(sxq[j + 1], sxd[j + 1], D8_ONLY ? nullptr : sxs[j + 1],
                                                HAS_DOT2 ? sdot2[j + 1] : nullptr, sub_blk, kqs);
                     }
@@ -3124,7 +3124,7 @@ __global__ void native_mmvq_wave_ktiled_kernel(const typename F::Block* __restri
                     for (int i = 0; i < R; ++i) {
                         if (row0 + i < n_out) tmp[j][i] += WO::dot(wv[i], xv_cur);
                     }
-                    if constexpr (j + 1 < NCOLS) xv_cur = xv_nxt;
+                    if (j + 1 < NCOLS) xv_cur = xv_nxt;
                     if constexpr (NCOLS >= 4) __builtin_amdgcn_sched_barrier(0);
                 }
             } else {
@@ -3247,10 +3247,10 @@ __global__ void native_mmvq_wave_ktiled_q6k_pair_kernel(const Q6KBlock* __restri
 #pragma unroll
             for (int j = 0; j < NCOLS; ++j) {
                 typename WO::X xv_nxt;
-                if constexpr (j + 1 < NCOLS) xv_nxt = WO::xload_lds(sxq[j + 1], sxd[j + 1], nullptr, nullptr, sub_blk, kqs);
+                if (j + 1 < NCOLS) xv_nxt = WO::xload_lds(sxq[j + 1], sxd[j + 1], nullptr, nullptr, sub_blk, kqs);
                 tmp1[j] += WO::dot(wv1, xv_cur);
                 tmp2[j] += WO::dot(wv2, xv_cur);
-                if constexpr (j + 1 < NCOLS) xv_cur = xv_nxt;
+                if (j + 1 < NCOLS) xv_cur = xv_nxt;
                 if constexpr (NCOLS >= 4) __builtin_amdgcn_sched_barrier(0);
             }
         }
@@ -3756,7 +3756,7 @@ __global__ void native_q8_0_packed_wave_kernel(const int8_t* __restrict__ qs, co
                 for (int j = 0; j < NCOLS; ++j) {
                     int2 u_nxt{};
                     float d_nxt = 0.0f;
-                    if constexpr (j + 1 < NCOLS) {
+                    if (j + 1 < NCOLS) {
                         u_nxt = reinterpret_cast<const int2*>(sxq[j + 1][sub_blk])[qpair];
                         d_nxt = sxd[j + 1][sub_blk];
                     }
@@ -3769,7 +3769,7 @@ __global__ void native_q8_0_packed_wave_kernel(const int8_t* __restrict__ qs, co
                             tmp[j][i] += d0[i] * d_cur * float(sumi);
                         }
                     }
-                    if constexpr (j + 1 < NCOLS) { u_cur = u_nxt; d_cur = d_nxt; }
+                    if (j + 1 < NCOLS) { u_cur = u_nxt; d_cur = d_nxt; }
                     if constexpr (NCOLS >= 4) __builtin_amdgcn_sched_barrier(0);
                 }
             } else {
@@ -4274,7 +4274,7 @@ __global__ void native_q6_k_packed_wave_kernel(const int* __restrict__ ql, const
                 for (int j = 0; j < NCOLS; ++j) {
                     int u0_n = 0, u1_n = 0;
                     float d0_n = 0.0f, d1_n = 0.0f;
-                    if constexpr (j + 1 < NCOLS) {
+                    if (j + 1 < NCOLS) {
                         u0_n = sxq[j + 1][sbl0 * 8 + q_lane];
                         u1_n = sxq[j + 1][(sbl0 + 4) * 8 + q_lane];
                         d0_n = sxd[j + 1][bq8_offset];
@@ -4289,7 +4289,7 @@ __global__ void native_q6_k_packed_wave_kernel(const int* __restrict__ ql, const
                             tmp[j][i] += dw[i] * sumf;
                         }
                     }
-                    if constexpr (j + 1 < NCOLS) { u0_c = u0_n; u1_c = u1_n; d0_c = d0_n; d1_c = d1_n; }
+                    if (j + 1 < NCOLS) { u0_c = u0_n; u1_c = u1_n; d0_c = d0_n; d1_c = d1_n; }
                     if constexpr (NCOLS >= 4) __builtin_amdgcn_sched_barrier(0);
                 }
             } else {
@@ -4402,7 +4402,7 @@ __global__ void native_q6_k_packed_pair_wave_kernel(const int* __restrict__ ql1,
             for (int j = 0; j < NCOLS; ++j) {
                 int u0_n = 0, u1_n = 0;
                 float d0_n = 0.0f, d1_n = 0.0f;
-                if constexpr (j + 1 < NCOLS) {
+                if (j + 1 < NCOLS) {
                     u0_n = sxq[j + 1][sbl0 * 8 + q_lane];
                     u1_n = sxq[j + 1][(sbl0 + 4) * 8 + q_lane];
                     d0_n = sxd[j + 1][bq8_offset];
@@ -4415,7 +4415,7 @@ __global__ void native_q6_k_packed_pair_wave_kernel(const int* __restrict__ ql1,
                 f2 += d0_c * __mul24(STRATA_DP4A(vi20, u0_c, 0), s20);
                 f2 += d1_c * __mul24(STRATA_DP4A(vi21, u1_c, 0), s21);
                 tmp2[j] += d2 * f2;
-                if constexpr (j + 1 < NCOLS) { u0_c = u0_n; u1_c = u1_n; d0_c = d0_n; d1_c = d1_n; }
+                if (j + 1 < NCOLS) { u0_c = u0_n; u1_c = u1_n; d0_c = d0_n; d1_c = d1_n; }
                 if constexpr (NCOLS >= 4) __builtin_amdgcn_sched_barrier(0);
             }
         }
